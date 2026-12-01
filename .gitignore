@@ -1,0 +1,7 @@
+# build trees
+code/build*/
+# fetched data and large outputs
+data/
+*.exr
+*.mp4
+*.raw.mp4
