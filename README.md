@@ -78,6 +78,8 @@ ctest --test-dir code/build --output-on-failure  # CPU oracles (core + core_offl
 code/build/app/orbit-hop --selftest              # GPU checks, validation layers on
 ```
 
+The GPU selftest (also the `gpu_selftest` ctest target) needs the Khronos validation layers (`vulkan-validation-layers` on Arch, `vulkan-validationlayers` on Homebrew); without them it stops with `requested_layers_not_present`.
+
 The test fixtures (Horizons states) are committed; `bake_ephemeris.py fixtures`, `fixtures_lt` and `fixtures_orient` regenerate them.
 
 ## Run
