@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Downloads the surface textures into data/textures (git-ignored) and records their checksums. Idempotent: files that exist are not fetched again.
+#
+# 1. The planets, the Moon and the Sun: Solar System Scope textures, https://www.solarsystemscope.com/textures/ , distributed under CC BY 4.0
+#    ("You may use, adapt, and share these textures for any purpose, even commercially"; the page states they are based on NASA elevation and
+#    imagery data; gaps are filled with fictional terrain). Licence page checked 2026-11-23. Credit line for anything published:
+#      "Planet textures: Solar System Scope (solarsystemscope.com), CC BY 4.0, based on NASA data."
+#
+# 2. Pluto, Charon, Io, Europa, Ganymede, Callisto, Titan, Triton: global mosaics from the USGS Astrogeology Science Center (Astropedia,
+#    https://astrogeology.usgs.gov/search/map/<slug>, files on https://planetarymaps.usgs.gov/mosaic/). NASA/USGS data, U.S. public domain
+#    (USGS: "USGS-authored or produced data and information are considered to be in the U.S. Public Domain",
+#    https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits ; NASA: "generally are not subject to copyright in the
+#    United States", https://www.nasa.gov/nasa-brand-center/images-and-media/ ; both checked 2026-11-25). The product pages (also checked
+#    2026-11-25) say: Io colour merge, Ganymede, Callisto, Triton "Access Constraints: public domain, Use Constraints: None / Please cite
+#    authors"; Europa, Titan, Pluto, Charon "Access Constraints: None" with "Use Constraints: None" (Europa) or "Please cite authors"
+#    (Titan, Pluto, Charon). Credits are in CREDITS.md (written below). Each GeoTIFF is converted by tools/make_textures.py (4096x2048 JPEG,
+#    east-positive longitude centred on 0, gaps filled) and then deleted; its SHA-256 is checked on download.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+cd "$here/../../data"
+mkdir -p textures && cd textures
+for f in 8k_mercury 4k_venus_atmosphere 8k_earth_daymap 8k_earth_clouds 8k_earth_nightmap 8k_moon 8k_mars 8k_jupiter 8k_saturn 2k_uranus 2k_neptune 8k_sun; do
+  [ -s "$f.jpg" ] || curl -fsSL -o "$f.jpg" "https://www.solarsystemscope.com/textures/download/$f.jpg"
+done
+
+# body | USGS product slug | file on planetarymaps.usgs.gov/mosaic | SHA-256 of that file (as downloaded 2026-11-25)
+usgs=(
+  "pluto|pluto_new_horizons_lorri_mvic_global_mosaic_300m|Pluto_NewHorizons_Global_Mosaic_300m_Jul2017_8bit.tif|592b7fb0f88cafa0bedf9f33bb71e983952a250ee8577edf2abfe814b473356b"
+  "charon|charon_new_horizons_lorri_mvic_global_mosaic_300m|Charon_NewHorizons_Global_Mosaic_300m_Jul2017_8bit.tif|4a874809e0a33a851cd026b8e4647f5875ed15807e677d413812367509564b00"
+  "io|io_galileo_ssi_voyager_color_merged_global_mosaic_1km|Io_GalileoSSI-Voyager_Global_Mosaic_ClrMerge_1km.tif|135f88cb645bfdb4e045b380971ab2ba14e230590c96c9c86cfe7310fda881ac"
+  "europa|europa_voyager_galileo_ssi_global_mosaic_500m|Europa_Voyager_GalileoSSI_global_mosaic_500m.tif|a323f0c9ccb47d5af9902ea8297fe81f9a9708795645b80801f103c3f7c9a624"
+  "ganymede|ganymede_voyager_galileo_ssi_global_mosaic_1km|Ganymede_Voyager_GalileoSSI_global_mosaic_1km.tif|c2c8d9506b8cf8f7a0a90d823d9052e91c8d9885cf7267fdce8de8216f4df888"
+  "callisto|callisto_galileo_voyager_global_mosaic_1km|Callisto_Voyager_GalileoSSI_global_mosaic_1km.tif|e1f0bd2e0e05de605d067d6b5f5ededddaf31ca6c064562a1ca770f15a7dbaa3"
+  "titan|titan_cassini_iss_global_mosaic_4005m|Titan_ISS_P19658_Mosaic_Global_4km.tif|ca0fe5f6f9bdba1b6d03245969a42336a010ddc17d636e5e06fffa939d10ca83"
+  "triton|triton_voyager_2_global_color_mosaic_600m|Triton_Voyager2_ClrMosaic_GlobalFill_600m.tif|f20ed332e85df469725629b81d3a73ad026897fe561ec59d6245d249a09507db"
+)
+sum() { if command -v sha256sum >/dev/null; then sha256sum "$@" | cut -d' ' -f1; else shasum -a 256 "$@" | cut -d' ' -f1; fi; }
+RELEASE_URL="${OHOP_RELEASE_URL:-https://github.com/AndreFMSantos/orbit-hop/releases/latest/download}"
+PACK_SHA="0c61fc40590cd8d041a9ecd83ca9fdccdd1f2f474ed170759daebf068bb2f4a3"
+need_usgs=0
+for b in pluto charon io europa ganymede callisto titan triton; do
+  [ -s "4k_$b.jpg" ] || need_usgs=1
+done
+
+tmp=""
+trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT
+
+if [ "$need_usgs" -eq 1 ] && [ "${OHOP_FROM_SOURCE:-0}" != "1" ]; then
+  tmp="$(mktemp -d)"
+  if curl -fsSL -o "$tmp/usgs.tar.gz" "$RELEASE_URL/orbit-hop-usgs-maps.tar.gz"; then
+    if [ "$(sum "$tmp/usgs.tar.gz")" = "$PACK_SHA" ]; then
+      tar -xzf "$tmp/usgs.tar.gz" -C .
+      echo "downloaded and verified: orbit-hop-usgs-maps.tar.gz"
+    else
+      echo "warning: orbit-hop-usgs-maps.tar.gz sha256 mismatch, falling back to USGS GeoTIFFs" >&2
+    fi
+  fi
+fi
+
+for row in "${usgs[@]}"; do
+  IFS='|' read -r body slug file sum_expected <<<"$row"
+  [ -s "4k_$body.jpg" ] && continue
+  [ -n "$tmp" ] || tmp="$(mktemp -d)"
+  echo "fetching $body ($slug)"
+  curl -fsSL -o "$tmp/$file" "https://planetarymaps.usgs.gov/mosaic/$file"
+  got="$(sum "$tmp/$file")"
+  [ "$got" = "$sum_expected" ] || { echo "SHA-256 mismatch for $file: $got (expected $sum_expected); USGS may have replaced the product, re-check its page and licence" >&2; exit 1; }
+  uv run "$here/make_textures.py" "$body" "$tmp/$file" "4k_$body.jpg"
+  rm -f "$tmp/$file"
+done
+
+if command -v sha256sum >/dev/null; then sha256sum ./*.jpg > SHA256SUMS; else shasum -a 256 ./*.jpg > SHA256SUMS; fi
+cat > CREDITS.md <<'EOF'
+# Texture credits (checked 2026-11-25; Solar System Scope part 2026-11-23)
+
+## Sun, planets, Earth's Moon (8k/4k/2k_*.jpg)
+Planet textures: Solar System Scope (solarsystemscope.com), CC BY 4.0, based on NASA data.
+https://www.solarsystemscope.com/textures/ : "You may use, adapt, and share these textures for any purpose, even commercially."
+
+## Pluto, Charon, Io, Europa, Ganymede, Callisto, Titan, Triton (4k_*.jpg)
+Global mosaics of the USGS Astrogeology Science Center (Astropedia), converted by code/tools/make_textures.py (resampled to 4096x2048, longitude
+east-positive centred on 0 deg, unmapped areas filled with the local/mean colour). NASA/USGS products, U.S. public domain: USGS "USGS-authored
+or produced data and information are considered to be in the U.S. Public Domain" (https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits);
+NASA content "generally are not subject to copyright in the United States", NASA to be acknowledged as the source
+(https://www.nasa.gov/nasa-brand-center/images-and-media/). Credit line for anything published:
+*Moon and dwarf-planet maps: NASA / JPL / USGS Astrogeology Science Center (public domain), see CREDITS.*
+
+| Body | Product (USGS Astropedia page) | Credit as stated on the page | Page licence fields |
+|---|---|---|---|
+| Pluto | https://astrogeology.usgs.gov/search/map/pluto_new_horizons_lorri_mvic_global_mosaic_300m (LORRI + MVIC, 300 m, Jul 2017) | NASA / Johns Hopkins University Applied Physics Laboratory / Southwest Research Institute / Lunar and Planetary Institute; New Horizons Team | Access: None; Use: Please cite authors |
+| Charon | https://astrogeology.usgs.gov/search/map/charon_new_horizons_lorri_mvic_global_mosaic_300m (LORRI + MVIC, 300 m, Jul 2017) | same | Access: None; Use: Please cite authors |
+| Io | https://astrogeology.usgs.gov/search/map/io_galileo_ssi_voyager_color_merged_global_mosaic_1km (Galileo SSI + Voyager colour merge, 1 km) | USGS Astrogeology Science Center; Planetary Data System | Access: public domain; Use: None |
+| Europa | https://astrogeology.usgs.gov/search/map/europa_voyager_galileo_ssi_global_mosaic_500m (Voyager + Galileo SSI, 500 m, grey) | T. Becker, USGS; B. Archinal, T. Colvin, M. Davies, A. Gitlin, R. Kirk, L. Weller | Access: None; Use: None |
+| Ganymede | https://astrogeology.usgs.gov/search/map/ganymede_voyager_galileo_ssi_global_mosaic_1km (Voyager + Galileo SSI, 1 km, grey) | USGS Astrogeology Science Center | Access: public domain; Use: None |
+| Callisto | https://astrogeology.usgs.gov/search/map/callisto_galileo_voyager_global_mosaic_1km (Voyager + Galileo SSI, 1 km, grey) | USGS Astrogeology Science Center | Access: public domain; Use: None |
+| Titan | https://astrogeology.usgs.gov/search/map/titan_cassini_iss_global_mosaic_4005m (Cassini ISS 938 nm, 4 km, grey; shows the surface through the haze) | Cassini ISS Team; NASA/JPL-Caltech/SSI | Access: None; Use: Please cite authors |
+| Triton | https://astrogeology.usgs.gov/search/map/triton_voyager_2_global_color_mosaic_600m (Voyager 2, 600 m, colour) | Lunar and Planetary Institute; NASA / JPL / Dr. Paul Schenk | Access: public domain; Use: Please cite authors |
+
+The Pluto, Charon, Europa and Titan pages do not repeat the words "public domain"; the products are NASA/USGS works covered by the two statements above.
+Source files are fetched from https://planetarymaps.usgs.gov/mosaic/ (name and SHA-256 in tools/fetch_textures.sh), converted, then deleted.
+Orientation of each map was checked against known surface features (see core/tests/test_textures.cpp).
+EOF
+ls -la

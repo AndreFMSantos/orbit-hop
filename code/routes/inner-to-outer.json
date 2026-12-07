@@ -1,0 +1,11 @@
+{
+  "name": "inner to outer: Earth, Moon, Mars, Jupiter, Saturn",
+  "start": { "body": "earth", "date": "2026-11-23 12:00:00", "dist": 3.0, "orbit_seconds": 4 },
+  "video": { "w": 1920, "h": 1080, "fps": 30, "stops": 1.0, "sky_gain": 1.0 },
+  "hops": [
+    { "to": "moon", "beta": 0.99, "orbit_seconds": 6 },
+    { "to": "mars", "beta": 0.9999, "orbit_seconds": 6 },
+    { "to": "jupiter", "beta": 0.9999, "orbit_seconds": 8, "fov": 50 },
+    { "to": "saturn", "beta": 0.9999, "orbit_seconds": 10 }
+  ]
+}

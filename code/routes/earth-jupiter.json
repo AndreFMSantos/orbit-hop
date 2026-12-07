@@ -1,0 +1,6 @@
+{
+  "name": "Earth to Jupiter at 0.9999 c",
+  "start": { "body": "earth", "date": "2026-11-23 12:00:00", "dist": 3.0, "orbit_seconds": 3 },
+  "video": { "w": 1920, "h": 1080, "fps": 30, "stops": 1.0 },
+  "hops": [ { "to": "jupiter", "beta": 0.9999, "orbit_seconds": 6 } ]
+}

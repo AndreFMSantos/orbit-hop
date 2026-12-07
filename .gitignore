@@ -1,7 +1,8 @@
 # build trees
 code/build*/
 # fetched data and large outputs
-data/
+data/*
+!data/README.md
 *.exr
 *.mp4
 *.raw.mp4
