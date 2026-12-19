@@ -89,7 +89,8 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
     return l;
   };
   scene_dsl_ = dsl({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER});
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER});
   tone_dsl_ = dsl({VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER});
 
   VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -113,7 +114,7 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
   si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   VK_CHECK(vkCreateSampler(c_.device, &si, nullptr, &sampler_));
 
-  const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSlots}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 7 * kSlots}};
+  const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSlots}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 9 * kSlots}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dp.maxSets = 2 * kSlots;
   dp.poolSizeCount = 2;
@@ -144,6 +145,10 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
   ski.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;           // right ascension wraps
   ski.addressModeV = ski.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;  // declination does not
   ski.maxLod = VK_LOD_CLAMP_NONE;
+  if (c_.max_anisotropy > 1.0f) {
+    ski.anisotropyEnable = VK_TRUE;
+    ski.maxAnisotropy = c_.max_anisotropy;
+  }
   VK_CHECK(vkCreateSampler(c_.device, &ski, nullptr, &sky_sampler_));
   sky::Skymap black;
   black.w = black.h = 1;
@@ -160,8 +165,23 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
   night_ = create_sky_texture(c_, black);
   night_.texel_angle = 0;
   bind_view(5, night_.image.view, sky_sampler_);
-  bodies_ = create_sky_array(c_, kBodyTexWidth, kBodyTexHeight, kBodyTexLayers);
+  bodies_ = create_srgb_array(c_, kBodyTexWidth, kBodyTexHeight, kBodyTexLayers);
   bind_view(6, bodies_.view, sky_sampler_);
+  {
+    VkSamplerCreateInfo ti{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    ti.magFilter = ti.minFilter = VK_FILTER_LINEAR;
+    ti.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    ti.addressModeU = ti.addressModeV = ti.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    ti.maxLod = VK_LOD_CLAMP_NONE;
+    if (c_.max_anisotropy > 1.0f) {
+      ti.anisotropyEnable = VK_TRUE;
+      ti.maxAnisotropy = c_.max_anisotropy;
+    }
+    VK_CHECK(vkCreateSampler(c_.device, &ti, nullptr, &tile_sampler_));
+    surf_tiles_stub_ = create_srgb_array(c_, 1, 1, 1);
+    bind_view(7, surf_tiles_stub_.view, tile_sampler_);
+    bind_view(8, surf_tiles_stub_.view, tile_sampler_);
+  }
 
   // Doppler colour table (core/include/ohop/blackbody_colour.hpp): 257 x 65 RGBA16F, linear filtering, clamped
   {
@@ -244,6 +264,7 @@ void Renderer::set_sky(const sky::Skymap& map) {
 
 void Renderer::set_surface(const sky::Skymap* map) {
   vkDeviceWaitIdle(c_.device);
+  surf_tiles_texel_angle_ = 0;
   sky::Skymap none;
   none.w = none.h = 1;
   none.rgb.assign(3, 0);
@@ -252,6 +273,63 @@ void Renderer::set_surface(const sky::Skymap* map) {
   bind_view(2, t.image.view, sky_sampler_);
   destroy_sky_texture(c_, surf_);
   surf_ = t;
+}
+
+void Renderer::set_surface_srgb(const surface::SrgbMap* map) {
+  vkDeviceWaitIdle(c_.device);
+  surf_tiles_texel_angle_ = 0;
+  surface::SrgbMap none;
+  none.w = none.h = 1;
+  none.rgba = {0, 0, 0, 255};
+  SkyTexture t = create_srgb_texture(c_, map ? *map : none);
+  if (!map) t.texel_angle = 0;
+  bind_view(2, t.image.view, sky_sampler_);
+  destroy_sky_texture(c_, surf_);
+  surf_ = t;
+}
+
+void Renderer::set_surface_tiles(const surface::LoadedSrgbTiles* tiles) {
+  vkDeviceWaitIdle(c_.device);
+  if (!tiles || tiles->tiles.empty()) {
+    surf_tiles_texel_angle_ = 0;
+    if (surf_tiles_.view) {
+      bind_view(7, surf_tiles_stub_.view, tile_sampler_);
+      destroy_sky_array(c_, surf_tiles_);
+    }
+    return;
+  }
+  const uint32_t layers = uint32_t(tiles->cols * tiles->rows);
+  if (surf_tiles_.w != uint32_t(tiles->tile_w) || surf_tiles_.h != uint32_t(tiles->tile_h) || surf_tiles_.layers != layers) {
+    bind_view(7, surf_tiles_stub_.view, tile_sampler_);
+    destroy_sky_array(c_, surf_tiles_);
+    surf_tiles_ = create_srgb_array(c_, uint32_t(tiles->tile_w), uint32_t(tiles->tile_h), layers);
+  }
+  for (uint32_t i = 0; i < layers; ++i) {
+    fill_srgb_layer(c_, surf_tiles_, i, tiles->tiles[i]);
+  }
+  bind_view(7, surf_tiles_.view, tile_sampler_);
+  surf_tiles_texel_angle_ = 2.0 * M_PI / double(tiles->full_w);
+}
+
+void Renderer::set_night_tiles(const surface::LoadedSrgbTiles* tiles) {
+  vkDeviceWaitIdle(c_.device);
+  if (!tiles || tiles->tiles.empty()) {
+    if (night_tiles_.view) {
+      bind_view(8, surf_tiles_stub_.view, tile_sampler_);
+      destroy_sky_array(c_, night_tiles_);
+    }
+    return;
+  }
+  const uint32_t layers = uint32_t(tiles->cols * tiles->rows);
+  if (night_tiles_.w != uint32_t(tiles->tile_w) || night_tiles_.h != uint32_t(tiles->tile_h) || night_tiles_.layers != layers) {
+    bind_view(8, surf_tiles_stub_.view, tile_sampler_);
+    destroy_sky_array(c_, night_tiles_);
+    night_tiles_ = create_srgb_array(c_, uint32_t(tiles->tile_w), uint32_t(tiles->tile_h), layers);
+  }
+  for (uint32_t i = 0; i < layers; ++i) {
+    fill_srgb_layer(c_, night_tiles_, i, tiles->tiles[i]);
+  }
+  bind_view(8, night_tiles_.view, tile_sampler_);
 }
 
 void Renderer::set_extra(int which, const sky::Skymap* map) {
@@ -267,21 +345,44 @@ void Renderer::set_extra(int which, const sky::Skymap* map) {
   slot = t;
 }
 
+void Renderer::set_extra_srgb(int which, const surface::SrgbMap* map) {
+  vkDeviceWaitIdle(c_.device);
+  surface::SrgbMap none;
+  none.w = none.h = 1;
+  none.rgba = {0, 0, 0, 255};
+  SkyTexture t = create_srgb_texture(c_, map ? *map : none);
+  if (!map) t.texel_angle = 0;
+  SkyTexture& slot = which == 0 ? clouds_ : night_;
+  bind_view(which == 0 ? 4u : 5u, t.image.view, sky_sampler_);
+  destroy_sky_texture(c_, slot);
+  slot = t;
+}
+
 bool Renderer::set_body_texture(int layer, const sky::Skymap& map) {
   if (layer < 0) return false;
   vkDeviceWaitIdle(c_.device);
   return fill_sky_layer(c_, bodies_, uint32_t(layer), map);
 }
 
+bool Renderer::set_body_texture_srgb(int layer, const surface::SrgbMap& map) {
+  if (layer < 0) return false;
+  vkDeviceWaitIdle(c_.device);
+  return fill_srgb_layer(c_, bodies_, uint32_t(layer), map);
+}
+
 Renderer::~Renderer() {
   vkDeviceWaitIdle(c_.device);
   destroy_sky_array(c_, bodies_);
+  destroy_sky_array(c_, surf_tiles_);
+  destroy_sky_array(c_, night_tiles_);
+  destroy_sky_array(c_, surf_tiles_stub_);
   destroy_sky_texture(c_, sky_);
   destroy_sky_texture(c_, surf_);
   destroy_sky_texture(c_, clouds_);
   destroy_sky_texture(c_, night_);
   destroy_image(c_, dop_);
   vkDestroySampler(c_.device, dop_sampler_, nullptr);
+  vkDestroySampler(c_.device, tile_sampler_, nullptr);
   vkDestroySampler(c_.device, sky_sampler_, nullptr);
   vkDestroyQueryPool(c_.device, queries_, nullptr);
   for (auto& b : ubo_) destroy_buffer(c_, b);

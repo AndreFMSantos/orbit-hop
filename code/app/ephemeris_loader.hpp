@@ -6,10 +6,13 @@
 
 #include "data_dir.hpp"
 #include "ohop/bodies.hpp"
+#include "ohop/probes.hpp"
+#include "tle_loader.hpp"
 
 namespace ohop {
 
 inline bool try_load_ephemeris() {
+  load_satellites();
   static eph::Ephemeris e;
   std::string err;
   if (!e.load(data_path("ephemeris/orbit-hop.obe"), &err)) {
@@ -18,6 +21,15 @@ inline bool try_load_ephemeris() {
     return false;
   }
   bodies::set_ephemeris(&e);
+  static probes::Probes pr;
+  std::string perr;
+  if (pr.load(data_path("ephemeris/probes.obe"), &perr)) {
+    pr.set_planets(&e);
+    probes::set_active(&pr);
+  } else {
+    std::fprintf(stderr, "no probe data (%s); probes are not shown. Get it with: code/tools/fetch_data.sh\n", perr.c_str());
+    probes::set_active(nullptr);
+  }
   const auto b = time::to_calendar(e.begin()), t = time::to_calendar(e.end());
   std::fprintf(stderr, "ephemeris: %zu bodies, %04d-%02d-%02d to %04d-%02d-%02d (JPL Horizons, DE441)\n", e.size(), b.year, b.month, b.day, t.year, t.month, t.day);
   return true;

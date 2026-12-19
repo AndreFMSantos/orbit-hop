@@ -1,6 +1,6 @@
 # orbit-hop
 
-A solar-system explorer whose camera is always in orbit around a body, and which **hops** from world to world at a speed you choose up to 0.99999 c, with the real special-relativistic view on the way: light time, aberration and Doppler shift, checked against independent results. Real positions from JPL Horizons (2020 to 2040), real rotation, Saturn's rings, the shadow of the Moon on Earth during the eclipse of 12 August 2026, atmospheres, an N-body "what if" mode. C++20 and Vulkan 1.3.
+A solar-system explorer where your camera is always in orbit around a planet or moon — and when you pick another world, you fly there at up to 99.999% of the speed of light, watching light time, aberration, and Doppler shift warp the sky as special relativity predicts. Built in C++20 and Vulkan 1.3 with real JPL Horizons positions from 1977 to 2040, deep-space probes, live ISS/Hubble tracking, and historic landing sites.
 
 ![Earth from orbit](docs/img/earth-from-orbit.jpg)
 
@@ -10,107 +10,82 @@ A solar-system explorer whose camera is always in orbit around a body, and which
 | The total eclipse of 2026-08-12: the Moon's shadow over Greenland and Iceland, from the real ephemeris | Saturn's rings, the planet's shadow on them and theirs on the planet |
 | ![Cruise at 0.9999 c](docs/img/hop-cruise.jpg) | ![Braking at Jupiter](docs/img/hop-braking.jpg) |
 | Earth to Jupiter at 0.9999 c: the whole forward sky is a blue blob a few degrees wide, everything behind is invisible | Braking: the Milky Way unwraps, Jupiter appears |
+| ![Voyager 2 at Neptune](docs/img/voyager2-neptune.jpg) | ![Where the probes are](docs/img/probes.jpg) |
+| 25 August 1989: Voyager 2 passes over Neptune's north pole | Voyager 1, Voyager 2, and New Horizons on 7 December 2026, with the paths they took |
 
-## What it does
+---
 
-- **Always in orbit, never rolled.** Pick a body; the camera circles it (one turn in 4 minutes by default, the same at every zoom; a real Keplerian orbit is an option). The camera is a latitude and a longitude about the body's pole, so no gesture can tilt the horizon. Left drag turns the planet like a globe, right drag looks around, the wheel zooms smoothly from a planet to the whole solar system, a click selects, and three buttons (keys `1 2 3`) frame the planet, the planet with its moons, or the solar system. Bodies too small to see become labelled markers; orbit lines are the real osculating conics and pass through the body.
-- **Sunlit objects are metered, the sky is not.** In the window an automatic exposure scales only reflected light, rings and atmospheres (like a camera metering the planet in focus); the sky never changes. When the Sun itself is in focus in the window, a metered solar filter reveals `8k_sun.jpg` with limb darkening instead of clipping to white. Command-line renders stay physical unless `--auto-exposure`.
-- **Real positions.** 18 bodies (Sun, planets, Pluto, the Moon, the Galilean moons, Titan, Triton, Charon) from JPL Horizons, Chebyshev-fitted (planets within 51 m of Horizons, the Moon within 0.6 m), IAU rotation of each body, texture maps for all 18 (planets: Solar System Scope, CC BY 4.0; Pluto, Charon, Io, Europa, Ganymede, Callisto, Titan, Triton: NASA/USGS Astrogeology mosaics, public domain; credits below).
-- **The hop.** Turns the camera so that the straight track leaves the planet behind it (from the Moons or system view it first comes in to the planet), accelerates from rest to cruise in 10 s of ship time, cruises, brakes, and enters orbit around the target. The view includes the light time (every body is where it was when its light left), aberration (exact at any speed, applied to rays), the Doppler shift of blackbody colours (T to D T, the Rayleigh-Jeans and Wien limits included) and the unresolved bodies as flux-conserving points. A trip card with a timeline, a map of the track, the clocks (on board, at home), the age of what you see, and a short explanation of aberration with the numbers of the current speed, shown once per trip and behind a "?". Every effect can be switched off for comparison, and `--split` shows the classic "no relativity" view next to the real one.
-- **Rings, eclipses, atmospheres.** Saturn, Uranus and Neptune rings with shadows both ways; the penumbra of every eclipse from the overlap of the solar and occulting discs; Rayleigh and Mie single scattering for Earth, Mars, Venus and Titan; Earth's clouds and city lights.
-- **What if.** A 4th-order symplectic N-body integration (Newtonian point masses plus J2) started from the real state at the chosen date: "what if Jupiter were 100 times heavier?". The altered orbit is drawn solid and the real one dashed, with a sentence saying how far a body is from where it would really be, and "Back to reality" restores everything. A card with presets (Jupiter x100, Sun x0.5, Io x100) or any body and factor starts it, the view and the time step follow, and the limits (Newtonian, point masses plus J2, stops at the end of the ephemeris in 2040) are in a tooltip.
-- **Video.** `--video` renders a whole hop or a JSON route (several hops in a row) deterministically through ffmpeg, HUD burned in, optional HDR10 (PQ, BT.2020).
+## Why this exists
 
-## Checked against independent results
+I built `orbit-hop` right after my [black-hole simulator](https://github.com/AndreFMSantos/black-hole-sim), mostly out of curiosity: *what would it actually look and feel like to hop across the real solar system near light speed without faking the physics?*
 
-The physics is validated by oracles that do not share code with the thing they test; the notes in [docs/physics](docs/physics) list every number and the bugs it found (a mirrored camera, Horizons' own inconsistency for Uranus and Neptune, float cancellation in three places; `07` covers the camera, views, orbit lines and exposure).
+Instead of loading triangle meshes or pre-canned animations, the scene is ray-cast analytically in a Vulkan 1.3 fragment shader using real JPL Horizons ephemerides, real planetary rotations, and exact relativistic ray transformations checked against independent math.
 
-| What | Oracle | Result |
-|---|---|---|
-| Positions | JPL Horizons at random off-node times | planets < 51 m, Moon 0.6 m, Charon 9 cm |
-| Light time | Horizons `VEC_CORR=LT` | Moon 0.4 m, Mars 49 m |
-| Rotation | Horizons sub-observer longitude | 0.0005 deg for six planets |
-| Eclipse | NASA Besselian elements (2026-08-12) | gamma 0.8972 vs 0.8978; umbra centre 65.3 N 25.7 W vs 65.2 N 25.2 W |
-| Aberration, Doppler | explicit Lorentz transformation of the photon 4-momentum | 1e-12 |
-| Moving sphere | Penrose-Terrell circle, GPU boundary pixels | 0.02 to 0.16 px |
-| Doppler colour | direct Planck integration | 1.3 % |
-| Hop kinematics | brute-force Simpson integration | 1e-9; arrival error 0.0003 m |
-| N-body | energy, angular momentum, time reversal, analytic Kepler orbit | 1e-13, 1e-12, 12 m, 1e-9 |
-| Rings, eclipses, atmosphere | CPU models in double, GPU pixel by pixel | 0.1 % to a few % |
-| beta = 0 | static render | bit for bit identical |
+Then v2 grew out of the next obvious itch: if the whole solar system is already in place, where are Voyager 1 and 2, New Horizons, Parker Solar Probe, and JWST right now — and what happens if we move the entire timeline back to 1977 so you can actually jump to the flybys with the planets where they really were? From there I also added live ISS/Hubble orbits, historic landing markers on the Moon, Mars, Venus, and Titan, higher-resolution NASA Earth maps, and a "What if?" gravity sandbox where you can make Jupiter 100× heavier and watch the orbits bend away.
 
-## Build
+---
 
-Linux with a Vulkan 1.3 GPU and `glslc` (shader compiler), CMake 3.22+, a C++20 compiler, `uv` (to bake the ephemeris), `ffmpeg` (videos). Developed on an RTX 5080 (Arch Linux, Wayland) and verified on macOS (Apple M3 Pro via Homebrew `molten-vk` + `vulkan-loader`; run with `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` if `libvulkan` is in Homebrew). The window's mouse and keyboard handling is covered by unit tests of the logic, not by automated input in a live compositor.
+## What you can do
 
-### 1. Compile
+- **Always-in-orbit camera:** Drag to spin around any body without ever rolling the horizon. Scroll smoothly from low orbit out to `800 au`, click to select, or press `1`, `2`, and `3` for planet, moons, and solar-system views.
+- **Relativistic hops (`H`):** Fly between 18 bodies (Sun, planets, Pluto, the Moon, Galilean moons, Titan, Triton, Charon) at any speed up to `0.99999 c`. The trip card tracks ship vs. home clocks, light-travel age, and a side-by-side `--split` comparison with non-relativistic flight.
+- **Deep-space probes & 1977–2040 timeline:** Follow Voyager 1 and 2, New Horizons, Parker Solar Probe, and JWST with their paths since launch, jump straight to 8 historic flybys (`--event 1..8`, `--view probes`), and orbit right around any probe marker.
+- **Live Earth, LEO satellites & historic landmarks:** Track the ISS and Hubble via CelesTrak TLEs and SGP4, browse 14 landing and rover sites (Apollo 11/15/17, Chang'e 4, Chandrayaan-3, Viking 1, Pathfinder, Spirit, Opportunity, Curiosity, InSight, Perseverance, Venera 13, Huygens) filtered by date, and view Earth with 16K/24K NASA Blue Marble, 43K Black Marble city lights, ocean glint, and optional near-real-time 8K global clouds when within ±3 days of today.
+- **Rings, eclipses & atmospheres:** Two-way ring shadows on Saturn, Uranus, and Neptune; eclipse penumbra from real disc overlap; Rayleigh and Mie single scattering on Earth, Mars, Venus, and Titan.
+- **"What if?" gravity sandbox:** Run a 4th-order symplectic N-body simulation from any date with custom body masses, comparing solid altered orbits against dashed real ones.
+- **Video tours:** Render a hop or a multi-hop JSON route deterministically to MP4 or HDR10 via `ffmpeg`.
 
-Compilation is intentionally offline and self-contained (no heavy assets are downloaded during `cmake`), keeping builds fast, reproducible, and separate from third-party asset licences:
+---
+
+## Quickstart
+
+Requires CMake 3.22+, a C++20 compiler, `glslc`, and a Vulkan 1.3 GPU (`ffmpeg` is optional for `--video`).
 
 ```bash
 cmake -S code -B code/build -DCMAKE_BUILD_TYPE=Release
 cmake --build code/build -j
-ctest --test-dir code/build -LE needs_data   # physics/core tests that do not require data/
+code/tools/fetch_data.sh         # fetches textures, star map, and pre-baked ephemerides into data/
+
+cd code
+build/app/orbit-hop
 ```
 
-### 2. Fetch runtime assets (`data/`)
+> **macOS note:** Verified on Apple Silicon (M3 Pro) via Homebrew `molten-vk` + `vulkan-loader`. If `libvulkan` is installed via Homebrew, run with `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib build/app/orbit-hop`.
 
-Runtime assets (all 18 surface textures ~79 MB, NASA SVS 8k HDR sky map ~125 MB compressed / ~556 MB uncompressed, and JPL Horizons ephemeris `orbit-hop.obe` ~26.7 MB) live outside Git in `data/`. Fetch everything with one command (idempotent, downloads the pre-baked ephemeris and converted NASA/USGS moon maps from GitHub Releases so `uv` is not required):
-
-```bash
-code/tools/fetch_data.sh
-# or via the optional CMake target:
-cmake --build code/build --target fetch_data
-```
-
-To regenerate the ephemeris and moon maps from upstream sources (JPL Horizons and USGS GeoTIFFs) instead, pass `OHOP_FROM_SOURCE=1` (requires `uv`):
-
-```bash
-code/tools/fetch_sky.sh                         # NASA star map, ~125 MB
-code/tools/fetch_textures.sh                    # planet textures (CC BY 4.0) and USGS/NASA moon/Pluto maps (public domain), see CREDITS.md
-uv run code/tools/bake_ephemeris.py bake        # JPL Horizons -> data/ephemeris/orbit-hop.obe (a few minutes, polite requests)
-```
-
-Once `data/` is populated, run the full test suite and GPU selftest:
-
-```bash
-ctest --test-dir code/build --output-on-failure  # CPU oracles (core + core_offline) + GPU selftest
-code/build/app/orbit-hop --selftest              # GPU checks, validation layers on
-```
-
-The GPU selftest (also the `gpu_selftest` ctest target) needs the Khronos validation layers (`vulkan-validation-layers` on Arch, `vulkan-validationlayers` on Homebrew); without them it stops with `requested_layers_not_present`.
-
-The test fixtures (Horizons states) are committed; `bake_ephemeris.py fixtures`, `fixtures_lt` and `fixtures_orient` regenerate them.
-
-## Run
+A few CLI examples to jump straight to interesting views:
 
 ```bash
 cd code
-build/app/orbit-hop                                              # window: pick a body, drag, zoom, Travel (H)
-build/app/orbit-hop --body saturn --date 2032-03-01 --shot saturn.png
 build/app/orbit-hop --body earth --date "2026-08-12 17:47:05" --over 65.3,-25.7 --shot umbra.png
-build/app/orbit-hop --body uranus --lat 90 --lon 0 --shot pole.png          # a camera position in the body's frame
-build/app/orbit-hop --body jupiter --view moons --window-shot moons.png     # planet | moons | system
-build/app/orbit-hop --hop earth:jupiter --at 0.5 --shot cruise.png          # a still from the hop
-build/app/orbit-hop --route routes/inner-to-outer.json --video tour.mp4 [--split] [--hdr10]
-build/app/orbit-hop --body earth --whatif --mass jupiter=100                # N-body what-if from the chosen date
+build/app/orbit-hop --hop earth:jupiter --at 0.5 --shot cruise.png
+build/app/orbit-hop --event 6 --shot voyager2-neptune.png       # Voyager 2 flyby at Neptune (1989)
+build/app/orbit-hop --view probes --shot probes.png              # Frame all visible deep-space probes
+build/app/orbit-hop --body earth --whatif --mass jupiter=100
 build/app/orbit-hop --help
 ```
 
-## Layout
+---
 
-| Folder | What |
-|---|---|
-| `code/core/` | header-only physics (Kepler, ephemeris, light time, relativity, trips, rings, eclipses, atmospheres, N-body, routes), no Vulkan, fully tested |
-| `code/gfx/`, `code/shaders/` | the Vulkan layer and the scene shader (rays, bodies, rings, atmospheres, relativity) |
-| `code/app/` | window, session, overlays, the UI (`ui.cpp`, theme, embedded Noto Sans), video |
-| `code/tools/` | ephemeris baking, fetch scripts, the gallery renderer |
-| `code/routes/` | example JSON tours |
-| `docs/physics/` | the physics notes written along the way |
+## Current status & honest limits
 
-## Honest limits
+- **Platforms:** Developed on Linux (RTX 5080, Arch Linux / Wayland, Vulkan 1.3) and verified on macOS (Apple M3 Pro via MoltenVK). Mouse and keyboard logic is covered by unit tests rather than automated input in a live compositor.
+- **Honest limits:**
+  - Rings are procedural bands on published boundaries with representative optical depths.
+  - Venus and Titan haze are artistic approximations.
+  - The N-body "what if" mode is Newtonian (point masses + J2), with no relativity and no asteroids.
+  - Sky colours under Doppler shift use a per-pixel colour-temperature approximation.
+  - Moon libration beyond the IAU series is not modelled.
+  - The ephemeris covers `1977–2040`; dates outside are clamped. Within 30 days of a flyby, probes are placed relative to the planet because published probe trajectories and modern planet ephemerides disagree (by about 14,000 km at Neptune).
+  - The interactive window optionally refreshes live Earth clouds and CelesTrak TLEs in the background; everything works fully offline with static maps and bundled fallback TLEs.
 
-Rings are procedural bands on the published boundaries (the optical depths are representative); Venus and Titan haze are artistic; the N-body mode has no relativity and no asteroids; the sky colours under Doppler use a per-pixel colour temperature (an approximation); the Moon's libration beyond the IAU series is not modelled. The ephemeris covers 2020 to 2040; dates outside are clamped.
+---
+
+## Digging deeper
+
+- [docs/technical-overview.md](docs/technical-overview.md) — full feature breakdown, independent oracle validation table, regenerating `data/` from JPL Horizons (`OHOP_FROM_SOURCE=1`), full CLI options, and repository layout
+- [docs/physics/](docs/physics/) — physics and engineering notes written along the way (`01` through `09`)
+- [data/README.md](data/README.md) — runtime asset breakdown and storage notes
+- [CREDITS.md](CREDITS.md) — third-party texture, star map, data, and font attributions
 
 ## Licence
 

@@ -35,7 +35,7 @@ usgs=(
   "triton|triton_voyager_2_global_color_mosaic_600m|Triton_Voyager2_ClrMosaic_GlobalFill_600m.tif|f20ed332e85df469725629b81d3a73ad026897fe561ec59d6245d249a09507db"
 )
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$@" | cut -d' ' -f1; else shasum -a 256 "$@" | cut -d' ' -f1; fi; }
-RELEASE_URL="${OHOP_RELEASE_URL:-https://github.com/AndreFMSantos/orbit-hop/releases/latest/download}"
+RELEASE_URL="${OHOP_RELEASE_URL:-https://github.com/AndreFMSantos/orbit-hop/releases/download/v2.0.0}"
 PACK_SHA="0c61fc40590cd8d041a9ecd83ca9fdccdd1f2f474ed170759daebf068bb2f4a3"
 need_usgs=0
 for b in pluto charon io europa ganymede callisto titan triton; do
@@ -69,13 +69,62 @@ for row in "${usgs[@]}"; do
   rm -f "$tmp/$file"
 done
 
+# 24K & 16K Earth daymaps (NASA Blue Marble, public domain) fetched directly from Wikimedia Commons (24000x12000)
+if [ ! -s "24k_earth_daymap.jpg" ]; then
+  bm_url="https://upload.wikimedia.org/wikipedia/commons/8/8f/Whole_world_-_land_and_oceans_12000.jpg"
+  if ! curl -fsSL -A "orbit-hop/2.0" -o "24k_earth_daymap.jpg.part" "$bm_url"; then
+    rm -f "24k_earth_daymap.jpg.part"
+    echo "warning: could not fetch 24K Blue Marble; keeping 8k_earth_daymap.jpg" >&2
+  else
+    mv "24k_earth_daymap.jpg.part" "24k_earth_daymap.jpg"
+    if command -v uv >/dev/null 2>&1; then
+      uv run --with pillow python3 -c "from PIL import Image; Image.MAX_IMAGE_PIXELS=None; im=Image.open('24k_earth_daymap.jpg'); w,h=im.size; px=im.load(); [px.__setitem__((w-1,y), px[w-2,y]) for y in range(h)]; im.save('24k_earth_daymap.jpg', quality=92)"
+    fi
+  fi
+fi
+
+if [ ! -s "16k_earth_daymap.jpg" ] && [ -s "24k_earth_daymap.jpg" ]; then
+  if command -v sips >/dev/null 2>&1; then
+    sips -s format jpeg -s formatOptions 90 -z 8192 16384 "24k_earth_daymap.jpg" --out "16k_earth_daymap.jpg" >/dev/null
+  elif command -v magick >/dev/null 2>&1; then
+    magick "24k_earth_daymap.jpg" -resize 16384x8192\! -quality 90 "16k_earth_daymap.jpg"
+  elif command -v uv >/dev/null 2>&1; then
+    uv run --with pillow python3 -c "from PIL import Image; Image.MAX_IMAGE_PIXELS=None; Image.open('24k_earth_daymap.jpg').resize((16384,8192), Image.Resampling.LANCZOS).save('16k_earth_daymap.jpg', quality=90)"
+  else
+    echo "warning: no resizer (sips/magick/uv) found for 16k_earth_daymap.jpg" >&2
+  fi
+fi
+
+if [ ! -s "43k_night_7.jpg" ]; then
+  bm_night_url="https://upload.wikimedia.org/wikipedia/commons/a/af/BlackMarble20161km.jpg"
+  if curl -fsSL -A "orbit-hop/2.0" -o "43k_earth_nightmap.jpg.part" "$bm_night_url"; then
+    if command -v uv >/dev/null 2>&1; then
+      uv run --with pillow python3 -c "from PIL import Image; Image.MAX_IMAGE_PIXELS=None; im=Image.open('43k_earth_nightmap.jpg.part'); [im.crop(((i%4)*10800,(i//4)*10800,(i%4+1)*10800,(i//4+1)*10800)).save(f'43k_night_{i}.jpg',quality=90) for i in range(8)]"
+    elif command -v magick >/dev/null 2>&1; then
+      for idx in 0 1 2 3 4 5 6 7; do
+        ox=$(((idx % 4) * 10800)); oy=$(((idx / 4) * 10800))
+        magick "43k_earth_nightmap.jpg.part" -crop "10800x10800+${ox}+${oy}" +repage -quality 90 "43k_night_${idx}.jpg"
+      done
+    else
+      echo "warning: no cropper (uv/magick) found for 43K nightmap; keeping 8k_earth_nightmap.jpg" >&2
+    fi
+    rm -f "43k_earth_nightmap.jpg.part"
+  else
+    rm -f "43k_earth_nightmap.jpg.part"
+    echo "warning: could not fetch 43K Black Marble nightmap; keeping 8k_earth_nightmap.jpg" >&2
+  fi
+fi
+
 if command -v sha256sum >/dev/null; then sha256sum ./*.jpg > SHA256SUMS; else shasum -a 256 ./*.jpg > SHA256SUMS; fi
 cat > CREDITS.md <<'EOF'
-# Texture credits (checked 2026-11-25; Solar System Scope part 2026-11-23)
+# Texture credits (checked 2026-11-25; Solar System Scope part 2026-11-23; Blue/Black Marble 2026-12-09)
 
 ## Sun, planets, Earth's Moon (8k/4k/2k_*.jpg)
 Planet textures: Solar System Scope (solarsystemscope.com), CC BY 4.0, based on NASA data.
 https://www.solarsystemscope.com/textures/ : "You may use, adapt, and share these textures for any purpose, even commercially."
+
+## Earth 24K & 16K daymaps, 43K nightmap (24k_earth_daymap.jpg, 16k_earth_daymap.jpg, 43k_earth_nightmap.jpg)
+NASA Blue Marble (Reto Stockli, NASA Earth Observatory / Goddard Space Flight Center) and NASA Black Marble 2016 (`BlackMarble20161km.jpg`, 43200x21600), U.S. public domain, fetched directly from Wikimedia Commons.
 
 ## Pluto, Charon, Io, Europa, Ganymede, Callisto, Titan, Triton (4k_*.jpg)
 Global mosaics of the USGS Astrogeology Science Center (Astropedia), converted by code/tools/make_textures.py (resampled to 4096x2048, longitude

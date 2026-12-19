@@ -22,7 +22,9 @@
 #include "ohop/png.hpp"
 #include "gfx/swapchain.hpp"
 #include "overlay.hpp"
+#include "cloud_loader.hpp"
 #include "sky_loader.hpp"
+#include "tle_loader.hpp"
 #include "ui.hpp"
 #include "ui_theme.hpp"
 #include "surface_loader.hpp"
@@ -80,6 +82,10 @@ class App {
     }
     make_present_semaphores();
     init_imgui();
+    if (o.shot_path.empty()) {
+      start_tle_refresh_async();
+      start_cloud_refresh_async();
+    }
   }
 
   ~App() {
@@ -203,9 +209,24 @@ class App {
   // upload the current body's texture when the body changed (a one-off hitch of a few hundred ms while the JPEG is decoded)
   void sync_surface() {
     const int want = s_.surface_body();
-    if (!o_.textures || surf_body_ == want) return;
+    const bool earth_changed = want >= 0 && bodies::catalogue()[size_t(want)].name == "earth" && earth_quality_ != s_.earth_quality;
+    if (!o_.textures || (surf_body_ == want && !earth_changed)) return;
     surf_body_ = want;
+    earth_quality_ = s_.earth_quality;
     apply_textures(bodies::catalogue()[size_t(want)].name, *r_, s_);
+    if (bodies::catalogue()[size_t(want)].name == "earth") live_clouds_uploaded_ = false;
+  }
+
+  void sync_earth_clouds(bool force = false) {
+    if (!o_.textures || s_.earth_cloud_strength == 0) return;
+    const bool want_live = s_.live_clouds && has_live_clouds_file() && epoch_is_near_now(s_.epoch);
+    if (!force && want_live == live_clouds_uploaded_) return;
+    const int max_w = bodies::catalogue()[size_t(s_.surface_body())].name == "earth" ? std::min(kMaxTextureWidth, int(r_->max_texture_dim())) : 2048;
+    if (upload_earth_clouds(*r_, s_, want_live, max_w)) {
+      live_clouds_uploaded_ = s_.live_clouds_active;
+      if (s_.live_clouds_active) std::fprintf(stderr, "clouds: using live satellite composite (%s)\n", s_.live_clouds_stamp.c_str());
+      else std::fprintf(stderr, "clouds: using static map\n");
+    }
   }
 
   float sc_x() const { return ImGui::GetIO().DisplayFramebufferScale.x; }
@@ -222,10 +243,50 @@ class App {
     for (const OverlayLine& l : ov.lines)
       for (size_t i = 1; i < l.pts.size(); ++i)
         if (l.pts[i - 1].ok && l.pts[i].ok) dl->AddLine(at(l.pts[i - 1].x, l.pts[i - 1].y), at(l.pts[i].x, l.pts[i].y), l.rgba, 1.0f);
+    for (const OverlayLine& l : ov.paths)
+      for (size_t i = 1; i < l.pts.size(); ++i)
+        if (l.pts[i - 1].ok && l.pts[i].ok) dl->AddLine(at(l.pts[i - 1].x, l.pts[i - 1].y), at(l.pts[i].x, l.pts[i].y), l.rgba, 1.2f);
     for (const OverlayGhost& g : ov.ghosts) {  // what-if: where the body would really be, hollow, on the dashed line
       const ImVec2 c = at(g.x, g.y);
       dl->AddCircle(c, 5.0f * k, IM_COL32(0, 0, 0, 160), 16, 3.2f * k);
       dl->AddCircle(c, 5.0f * k, IM_COL32(255, 255, 255, 235), 16, 1.6f * k);
+    }
+    for (const OverlayProbe& p : ov.probes) {  // a diamond, so a probe is never taken for a body
+      const ImVec2 c = at(p.x, p.y);
+      const float r = 5.5f * k;
+      const bool sel = p.probe == s_.probe_card;
+      const ImU32 col = ui_theme::u32(sel ? ui_theme::kAccent : ui_theme::kText, 0.95f);
+      dl->AddQuad({c.x, c.y - r}, {c.x + r, c.y}, {c.x, c.y + r}, {c.x - r, c.y}, col, 1.3f * k);
+      if (p.show_text) {
+        const ImVec2 t = at(p.tx, p.ty + 1.0f), ts = ImGui::CalcTextSize(p.text.c_str());
+        dl->AddRectFilled({t.x - 4 * k, t.y - 1 * k}, {t.x + ts.x + 4 * k, t.y + ts.y + 1 * k}, IM_COL32(4, 6, 10, 150), 4.0f * k);
+        dl->AddText(t, col, p.text.c_str());
+      }
+    }
+    for (const OverlayProbe& p : ov.sats) {
+      const ImVec2 c = at(p.x, p.y);
+      const float r = 5.5f * k;
+      const bool sel = p.probe == s_.sat_card;
+      const ImU32 col = sel ? ui_theme::u32(ui_theme::kAccent, 0.98f) : IM_COL32(112, 224, 255, 245);
+      dl->AddQuad({c.x, c.y - r}, {c.x + r, c.y}, {c.x, c.y + r}, {c.x - r, c.y}, col, 1.4f * k);
+      if (p.show_text) {
+        const ImVec2 t = at(p.tx, p.ty + 1.0f), ts = ImGui::CalcTextSize(p.text.c_str());
+        dl->AddRectFilled({t.x - 4 * k, t.y - 1 * k}, {t.x + ts.x + 4 * k, t.y + ts.y + 1 * k}, IM_COL32(4, 6, 10, 150), 4.0f * k);
+        dl->AddText(t, col, p.text.c_str());
+      }
+    }
+    for (const OverlayProbe& p : ov.landmarks) {
+      const ImVec2 c = at(p.x, p.y);
+      const float r = 4.5f * k;
+      const bool sel = p.probe == s_.landmark_card;
+      const ImU32 col = sel ? ui_theme::u32(ui_theme::kAccent, 0.98f) : IM_COL32(144, 240, 128, 245);
+      dl->AddCircleFilled(c, 2.2f * k, col, 12);
+      dl->AddCircle(c, r, col, 16, 1.3f * k);
+      if (p.show_text) {
+        const ImVec2 t = at(p.tx, p.ty + 1.0f), ts = ImGui::CalcTextSize(p.text.c_str());
+        dl->AddRectFilled({t.x - 4 * k, t.y - 1 * k}, {t.x + ts.x + 4 * k, t.y + ts.y + 1 * k}, IM_COL32(4, 6, 10, 150), 4.0f * k);
+        dl->AddText(t, col, p.text.c_str());
+      }
     }
     for (const OverlayLabel& l : ov.labels) {
       if (!l.marker && !l.show_text) continue;
@@ -436,7 +497,27 @@ class App {
         const bool click = click_.release(x * sx, y * sy);
         if (left_down_) { left_down_ = false; s_.end_drag(); }
         if (click) ui_on_drag(ui_);
-        if (click && s_.mode == Mode::Orbit) { const int hit = overlay_cache_.ov.pick(float(x * sx), float(y * sy), float(views::kPickMinPx) * sc_x()); if (hit >= 0) s_.select_framed(hit); }
+        if (click && s_.mode == Mode::Orbit) {
+          const float r = float(views::kPickMinPx) * sc_x();
+          const int lm = overlay_cache_.ov.pick_landmark(float(x * sx), float(y * sy), r);
+          if (lm >= 0) {
+            s_.select_landmark(lm);
+          } else {
+            const int sa = overlay_cache_.ov.pick_sat(float(x * sx), float(y * sy), r);
+            if (sa >= 0) {
+              s_.select_sat(sa);
+            } else {
+              const int pr = overlay_cache_.ov.pick_probe(float(x * sx), float(y * sy), r);
+              if (pr >= 0) {
+                s_.select_probe(pr);
+              } else {
+                const int hit = overlay_cache_.ov.pick(float(x * sx), float(y * sy), r);
+                if (hit >= 0) s_.select_framed(hit);
+                else { s_.probe_card = -1; s_.sat_card = -1; s_.landmark_card = -1; }
+              }
+            }
+          }
+        }
       }
       if (rmb && !right_down_ && !ui) right_down_ = true;
       if (!rmb) right_down_ = false;
@@ -462,7 +543,10 @@ class App {
       s_.set_aspect(double(sc_->extent.width) / std::max(1u, sc_->extent.height));
 
       sync_surface();
+      poll_tle_refresh();
       if (o_.textures) apply_context_textures(*r_, s_, int(sc_->extent.height), 1);  // one more body map per frame while some visible body has none
+      const bool cloud_updated = poll_cloud_refresh();
+      sync_earth_clouds(cloud_updated);
       const bool f12 = glfwGetKey(win_, GLFW_KEY_F12) == GLFW_PRESS;
       if (f12 && !key_f12_) {  // screenshot of what is on screen (UI included) into ./shots/
         std::filesystem::create_directories("shots");
@@ -520,6 +604,8 @@ class App {
   WindowOptions o_;
   Session s_;
   int surf_body_ = -1;
+  Session::EarthQuality earth_quality_ = Session::EarthQuality::Q24K;
+  bool live_clouds_uploaded_ = false;
   UiState ui_;
   OverlayCache overlay_cache_;  // the overlay of the frame on screen (its markers: a click picks from them), rebuilt only when its inputs change
   views::ClickTracker click_;

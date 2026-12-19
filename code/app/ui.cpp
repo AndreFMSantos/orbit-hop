@@ -461,6 +461,7 @@ void top_bar() {
   std::vector<float> w{dropdown_w(sel.c_str()) + M.k * 24.0f};
   for (const char* l : vlabel) w.push_back(btn_w(l));
   w.push_back(btn_w("What if"));
+  w.push_back(dropdown_w("Probes"));
   const float avail = M.disp.x - 2 * M.margin - 2 * M.pad;
   std::vector<Slot> slots;
   const int last = wrap_items(w, avail - gear_w - M.gap, M.gap, 0, slots);
@@ -486,6 +487,35 @@ void top_bar() {
   if (btn("What if", w[4], s.experiment || S->whatif_open, !hop)) { S->whatif_open = !S->whatif_open; if (S->whatif_open) S->travel_open = false; }
   rec("What if");
   tip(hop ? "Not during a trip." : "An experiment: change the mass of a planet or the Sun and watch how the orbits change, next to what really happens.");
+  put(slots[5]);
+  if (dropdown("Probes##probes", w[5], false, !hop)) ImGui::OpenPopup("probe_list");
+  rec("probes");
+  tip(hop ? "Not during a trip." : "Voyager, New Horizons and other probes: see where they all are, or jump to the day one of them passed a planet.");
+  ImGui::SetNextWindowPos({ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4}, ImGuiCond_Always);
+  if (ImGui::BeginPopup("probe_list")) {
+    if (ImGui::Selectable("Where they are now", false, probes::active() ? 0 : ImGuiSelectableFlags_Disabled)) s.frame_probes(aspect);
+    ImGui::Separator();
+    for (int p = 0; p < int(probes::catalogue().size()); ++p) {  // every probe, with why it is missing; a click opens its card
+      const std::string why = probe_unavailable(p, s.epoch), name(probes::catalogue()[size_t(p)].name);
+      if (ImGui::Selectable((why.empty() ? name : name + "  (" + why + ")").c_str(), s.probe_card == p, probes::active() ? 0 : ImGuiSelectableFlags_Disabled)) s.select_probe(p);
+    }
+    ImGui::Separator();
+    for (int k = 0; k < int(satellites::catalogue().size()); ++k) {
+      const satellites::Info& si = satellites::catalogue()[size_t(k)];
+      const bool launched = !satellites::active() || time::diff(s.epoch, satellites::active()->launch_epoch(k)) >= 0.0;
+      char label[128];
+      if (launched) std::snprintf(label, sizeof label, "%.*s", int(si.name.size()), si.name.data());
+      else std::snprintf(label, sizeof label, "%.*s  (starts %04d-%02d-%02d)", int(si.name.size()), si.name.data(), si.launch_year, si.launch_month, si.launch_day);
+      if (ImGui::Selectable(label, s.sat_card == k, satellites::active() ? 0 : ImGuiSelectableFlags_Disabled)) s.select_sat(k);
+    }
+    ImGui::Separator();
+    for (const events::Event& e : events::all()) {
+      const std::string why = event_unavailable(e);
+      if (ImGui::Selectable(std::string(e.title).c_str(), false, why.empty() ? 0 : ImGuiSelectableFlags_Disabled)) S->notice = s.jump_to(e);
+      if (!why.empty()) tip(why.c_str(), false);
+    }
+    ImGui::EndPopup();
+  }
   ImGui::SetCursorPos({M.pad + avail - gear_w, M.pad});
   if (btn("##gear", gear_w, S->advanced)) { S->advanced = !S->advanced; S->explain_asked = false; }
   icon_gear(S->advanced);
@@ -626,6 +656,7 @@ void travel_card() {
   ImGui::Dummy({0, M.gap * 0.5f});
   ImGui::TextColored(kTextDim, "To");
   rec("to_l");
+  if (S->dest < 0 || S->dest >= int(bodies::catalogue().size())) ui_set_destination(*S, *SS, S->dest);  // normally ui_update has; never index the catalogue with -1
   if (dropdown((display_name(bodies::catalogue()[size_t(S->dest)].name) + "##dest").c_str(), inner)) ImGui::OpenPopup("dest_list");
   rec("dest");
   tip("Where to go. The trip starts from where the camera is now and ends in front of the destination.");
@@ -1093,6 +1124,22 @@ void advanced_panel(const UiStats& st) {
   bool lines = S->ov.show == OrbitLines::Auto;
   if (check("Orbit lines", &lines, "Orbit paths: moon orbits in the planet-and-moons view, planet orbits in the solar-system view.")) S->ov.show = lines ? OrbitLines::Auto : OrbitLines::Off;
   check("Names", &S->ov.labels, "Labels next to the bodies.");
+  check("Probes", &s.show_probes, "Markers and paths of Voyager 1 and 2, New Horizons, Parker Solar Probe and the James Webb telescope, at the dates for which there is data.");
+  check("Landmarks", &s.show_landmarks, "Surface markers for historic landings and rovers on the Moon, Mars, Venus and Titan.");
+  check("Live Earth clouds", &s.live_clouds, "Uses a near-real-time global satellite cloud map when the date is within 3 days of today. Falls back to the static map offline or for other dates.");
+  {
+    ImGui::TextColored(kTextDim, "Earth texture:");
+    ImGui::SameLine();
+    const float bw = text_w("24K") + 2 * M.fpx;
+    if (btn("8K", bw, s.earth_quality == Session::EarthQuality::Q8K)) s.earth_quality = Session::EarthQuality::Q8K;
+    tip("8192x4096 (lowest VRAM, Solar System Scope map).");
+    ImGui::SameLine();
+    if (btn("16K", bw, s.earth_quality == Session::EarthQuality::Q16K)) s.earth_quality = Session::EarthQuality::Q16K;
+    tip("16384x8192 NASA Blue Marble (single texture).");
+    ImGui::SameLine();
+    if (btn("24K", bw, s.earth_quality == Session::EarthQuality::Q24K)) s.earth_quality = Session::EarthQuality::Q24K;
+    tip("24000x12000 NASA Blue Marble (4x2 tiled array, sharpest close-up). Falls back to 16K/8K if not downloaded.");
+  }
 
   section("What if");
   ImGui::PushTextWrapPos(0);
@@ -1130,6 +1177,175 @@ bool info_overlaps(float x0, float y0, float x1, float y1) {
   return false;
 }
 
+// The card of a clicked probe, where the Info panel sits
+void probe_panel(float x, float y, float ymax) {
+  Session& s = *SS;
+  const probes::Probes* data = probes::active();
+  const probes::Info& info = probes::catalogue()[size_t(s.probe_card)];
+  const float W = std::min(M.k * 310.0f, M.disp.x - 2 * M.margin);
+  if (!data || ymax - y < 5 * M.itemh || info_overlaps(x, y, x + W, ymax)) return;
+  ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, ymax - y});
+  begin_win("info", {x, y}, {W, 0}, {0, 0}, ImGuiWindowFlags_AlwaysAutoResize);
+  title(std::string(info.name).c_str());
+  rec("probe_title");
+  ImGui::SameLine(W - M.pad - M.itemh);
+  const int p = s.probe_card;
+  const bool close = close_btn("##probe_close", "probe_close");
+  const time::Calendar launch = time::to_calendar(data->first(p));
+  ImGui::PushTextWrapPos(W - M.pad);
+  ImGui::TextColored(kTextDim, "%s", std::string(info.agency).c_str());
+  ImGui::Text("Launched %04d-%02d-%02d", launch.year, launch.month, launch.day);
+  kepler::State st;
+  if (data->state(p, s.epoch, st)) {
+    ImGui::Text("%.2f au from the Sun", norm(st.r - bodies::position(0, s.epoch)) / bodies::kAu);
+    const double spd_kms = norm(st.v - bodies::state(0, s.epoch).v) / 1000.0;
+    ImGui::Text("%.1f km/s relative to the Sun", spd_kms);
+    const double lt = norm(st.r - bodies::position(bodies::find("earth"), s.epoch)) / lighttime::kC;
+    ImGui::Text("Light from Earth takes %s", duration_text(lt).c_str());
+  } else {
+    ImGui::TextColored(kTextDim, "No data for this date.");
+  }
+  rec("probe_data");
+  if (const ProbeFacts* pf = probe_facts(info.key)) {
+    ImGui::Dummy({0, M.gap * 0.25f});
+    ImGui::TextColored(kAccent, "Mission");
+    ImGui::TextUnformatted(pf->purpose.data(), pf->purpose.data() + pf->purpose.size());
+    ImGui::Dummy({0, M.gap * 0.25f});
+    ImGui::TextColored(kAccent, "Key findings");
+    for (const std::string_view item : pf->findings) {
+      if (item.empty()) continue;
+      ImGui::Bullet();
+      ImGui::TextUnformatted(item.data(), item.data() + item.size());
+    }
+    ImGui::Dummy({0, M.gap * 0.25f});
+    ImGui::TextColored(kAccent, "Curiosities");
+    for (const std::string_view item : pf->curiosities) {
+      if (item.empty()) continue;
+      ImGui::Bullet();
+      ImGui::TextUnformatted(item.data(), item.data() + item.size());
+    }
+    ImGui::Dummy({0, M.gap * 0.25f});
+    ImGui::TextColored(kTextDim, "%.*s", int(pf->status.size()), pf->status.data());
+  }
+  ImGui::PopTextWrapPos();
+  end_win();
+  if (close) s.probe_card = -1;
+}
+
+void sat_panel(float x, float y, float ymax) {
+  Session& s = *SS;
+  const satellites::Satellites* data = satellites::active();
+  const satellites::Info& info = satellites::catalogue()[size_t(s.sat_card)];
+  const float W = std::min(M.k * 310.0f, M.disp.x - 2 * M.margin);
+  if (!data || ymax - y < 5 * M.itemh || info_overlaps(x, y, x + W, ymax)) return;
+  ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, ymax - y});
+  begin_win("info", {x, y}, {W, 0}, {0, 0}, ImGuiWindowFlags_AlwaysAutoResize);
+  title(std::string(info.name).c_str());
+  rec("probe_title");
+  ImGui::SameLine(W - M.pad - M.itemh);
+  const int p = s.sat_card;
+  const bool close = close_btn("##probe_close", "probe_close");
+  ImGui::PushTextWrapPos(W - M.pad);
+  ImGui::TextColored(kTextDim, "%s", std::string(info.agency).c_str());
+  ImGui::Text("Launched %04d-%02d-%02d", info.launch_year, info.launch_month, info.launch_day);
+  kepler::State st;
+  bool approx = false;
+  if (data->state_geocentric(p, s.epoch, st, &approx)) {
+    const int earth = bodies::find("earth");
+    const double R_earth = bodies::catalogue()[size_t(earth)].radius;
+    const double alt_km = std::max(0.0, (norm(st.r) - R_earth) / 1000.0);
+    const double spd_kms = norm(st.v) / 1000.0;
+    const double per_min = data->period_seconds(p) / 60.0;
+    const Vec3 to_sun = normalize(bodies::position(0, s.epoch) - bodies::position(earth, s.epoch));
+    const double proj = dot(st.r, to_sun);
+    const bool in_shadow = proj < 0.0 && norm(st.r - proj * to_sun) < R_earth;
+    const time::Calendar tle_c = time::to_calendar(data->tle_epoch(p));
+    ImGui::Text("%.0f km above Earth  (%.2f km/s)", alt_km, spd_kms);
+    ImGui::Text("Period %.1f min  -  %s", per_min, in_shadow ? "In Earth's shadow" : "In sunlight");
+    ImGui::TextColored(kTextDim, "TLE epoch %04d-%02d-%02d", tle_c.year, tle_c.month, tle_c.day);
+    if (approx) ImGui::TextColored(kAccent, "Approximate orbit (far from TLE epoch).");
+  } else {
+    ImGui::TextColored(kTextDim, "Not launched yet on this date (starts %04d-%02d-%02d).", info.launch_year, info.launch_month, info.launch_day);
+  }
+  rec("probe_data");
+  if (const ProbeFacts* pf = probe_facts(info.key)) {
+    ImGui::Dummy({0, M.gap * 0.25f});
+    ImGui::TextColored(kAccent, "Mission");
+    ImGui::TextUnformatted(pf->purpose.data(), pf->purpose.data() + pf->purpose.size());
+    ImGui::Dummy({0, M.gap * 0.25f});
+    ImGui::TextColored(kAccent, "Key findings");
+    for (const std::string_view item : pf->findings) {
+      if (item.empty()) continue;
+      ImGui::Bullet();
+      ImGui::TextUnformatted(item.data(), item.data() + item.size());
+    }
+    ImGui::Dummy({0, M.gap * 0.25f});
+    ImGui::TextColored(kAccent, "Curiosities");
+    for (const std::string_view item : pf->curiosities) {
+      if (item.empty()) continue;
+      ImGui::Bullet();
+      ImGui::TextUnformatted(item.data(), item.data() + item.size());
+    }
+    ImGui::Dummy({0, M.gap * 0.25f});
+    ImGui::TextColored(kTextDim, "%.*s", int(pf->status.size()), pf->status.data());
+  }
+  ImGui::PopTextWrapPos();
+  end_win();
+  if (close) s.sat_card = -1;
+}
+
+void landmark_panel(float x, float y, float ymax) {
+  Session& s = *SS;
+  const auto& lcat = landmarks::catalogue();
+  if (s.landmark_card < 0 || s.landmark_card >= int(lcat.size())) return;
+  const landmarks::Landmark& lm = lcat[size_t(s.landmark_card)];
+  const float W = std::min(M.k * 310.0f, M.disp.x - 2 * M.margin);
+  if (ymax - y < 5 * M.itemh || info_overlaps(x, y, x + W, ymax)) return;
+  ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, ymax - y});
+  begin_win("info", {x, y}, {W, 0}, {0, 0}, ImGuiWindowFlags_AlwaysAutoResize);
+  title(std::string(lm.name).c_str());
+  rec("probe_title");
+  ImGui::SameLine(W - M.pad - M.itemh);
+  const int idx = s.landmark_card;
+  const bool close = close_btn("##probe_close", "probe_close");
+  ImGui::PushTextWrapPos(W - M.pad);
+  const std::string body_disp = display_name(lm.body);
+  ImGui::TextColored(kTextDim, "%.*s  -  %s", int(lm.agency.size()), lm.agency.data(), body_disp.c_str());
+  ImGui::Text("%.*s", int(lm.site.size()), lm.site.data());
+  const double lon_abs = std::abs(lm.lon_east_deg > 180.0 ? lm.lon_east_deg - 360.0 : lm.lon_east_deg);
+  const char ns = lm.lat_deg >= 0 ? 'N' : 'S';
+  const char ew = (lm.lon_east_deg >= 0 && lm.lon_east_deg <= 180.0) ? 'E' : 'W';
+  ImGui::Text("%.2f deg %c, %.2f deg %c", std::abs(lm.lat_deg), ns, lon_abs, ew);
+  if (landmarks::exists_at(idx, s.epoch)) {
+    ImGui::Text("Landed %04d-%02d-%02d", lm.year, lm.month, lm.day);
+  } else {
+    ImGui::TextColored(kAccent, "Not landed yet on this date (lands %04d-%02d-%02d).", lm.year, lm.month, lm.day);
+  }
+  rec("probe_data");
+  ImGui::Dummy({0, M.gap * 0.25f});
+  ImGui::TextColored(kAccent, "Mission");
+  ImGui::TextUnformatted(lm.purpose.data(), lm.purpose.data() + lm.purpose.size());
+  ImGui::Dummy({0, M.gap * 0.25f});
+  ImGui::TextColored(kAccent, "Key findings");
+  for (const std::string_view item : lm.findings) {
+    if (item.empty()) continue;
+    ImGui::Bullet();
+    ImGui::TextUnformatted(item.data(), item.data() + item.size());
+  }
+  ImGui::Dummy({0, M.gap * 0.25f});
+  ImGui::TextColored(kAccent, "Curiosities");
+  for (const std::string_view item : lm.curiosities) {
+    if (item.empty()) continue;
+    ImGui::Bullet();
+    ImGui::TextUnformatted(item.data(), item.data() + item.size());
+  }
+  ImGui::Dummy({0, M.gap * 0.25f});
+  ImGui::TextColored(kTextDim, "%.*s", int(lm.status.size()), lm.status.data());
+  ImGui::PopTextWrapPos();
+  end_win();
+  if (close) s.landmark_card = -1;
+}
+
 void info_panel() {
   Session& s = *SS;
   const auto& cat = bodies::catalogue();
@@ -1140,6 +1356,9 @@ void info_panel() {
   float y = S->top_bottom + M.gap;
   for (const UiRect& w : S->wins) if (w.name == "whatif_run") y = std::max(y, w.y1 + M.gap);
   const float ymax = S->bottom_top - M.gap;
+  if (s.landmark_card >= 0) { landmark_panel(x, y, ymax); return; }
+  if (s.sat_card >= 0) { sat_panel(x, y, ymax); return; }
+  if (s.probe_card >= 0) { probe_panel(x, y, ymax); return; }
   if (!S->info_init) { S->info_init = true; S->info_collapsed = x + W + M.gap > 0.3f * M.disp.x; }  // the planet sits in the middle: keep its 40 % clear
   const std::string who = display_name(cat[size_t(s.body)].name);
   const bool wide = !S->info_collapsed && ymax - y >= 6 * M.itemh && !info_overlaps(x, y, x + W, ymax);
@@ -1180,12 +1399,39 @@ void info_panel() {
     std::snprintf(nm, sizeof nm, "info_fact%d", i);
     rec(nm);
   }
+  {
+    const auto& lcat = landmarks::catalogue();
+    bool has_lm = false;
+    for (const auto& lm : lcat) if (lm.body == cat[size_t(s.body)].name) { has_lm = true; break; }
+    if (has_lm) {
+      ImGui::Dummy({0, M.gap * 0.25f});
+      ImGui::TextColored(kAccent, "Surface missions");
+      for (int idx = 0; idx < int(lcat.size()); ++idx) {
+        if (lcat[size_t(idx)].body != cat[size_t(s.body)].name) continue;
+        const landmarks::Landmark& lm = lcat[size_t(idx)];
+        const bool landed = landmarks::exists_at(idx, s.epoch);
+        char lbl[96];
+        if (landed) std::snprintf(lbl, sizeof lbl, "%.*s  (%d)", int(lm.name.size()), lm.name.data(), lm.year);
+        else std::snprintf(lbl, sizeof lbl, "%.*s  (lands %d)", int(lm.name.size()), lm.name.data(), lm.year);
+        if (!landed) ImGui::PushStyleColor(ImGuiCol_Text, kTextDim);
+        if (ImGui::Selectable(lbl, s.landmark_card == idx)) s.select_landmark(idx);
+        if (!landed) ImGui::PopStyleColor();
+      }
+    }
+  }
   ImGui::Dummy({0, M.gap * 0.25f});
   ImGui::TextColored(kAccent, "About the data");
   rec("info_data_l");
   ImGui::PushTextWrapPos(W - M.pad);
   ImGui::TextUnformatted(f->data_note.data(), f->data_note.data() + f->data_note.size());
   rec("info_data");
+  if (cat[size_t(s.body)].name == "earth") {
+    if (s.live_clouds_active && !s.live_clouds_stamp.empty()) {
+      ImGui::TextColored(kAccent, "Live clouds: updated %s (global satellite composite).", s.live_clouds_stamp.c_str());
+    } else if (s.live_clouds) {
+      ImGui::TextColored(kTextDim, "Showing static clouds (date outside +/-3 days of today, or offline).");
+    }
+  }
   {
     const views::View v = s.current_view(M.disp.x / std::max(1.0f, M.disp.y));
     ImGui::Dummy({0, M.gap * 0.25f});

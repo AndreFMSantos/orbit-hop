@@ -6,7 +6,7 @@
 //    ecliptic and equinox of J2000). The Earth row is the Earth-Moon barycentre, so Earth is off by up to ~4700 km. Pluto is not in that
 //    table: the values are the older JPL mean elements, kept until P3.
 //  - Moon: Meeus mean elements (Astronomical Algorithms, ch. 47), relative to Earth; the plane is the mean ecliptic of date, here taken as J2000.
-//  - P3: with a baked ephemeris loaded (set_ephemeris) positions come from JPL Horizons Chebyshev fits (2020-2040, barycentric, ICRF); the mean
+//  - P3: with a baked ephemeris loaded (set_ephemeris) positions come from JPL Horizons Chebyshev fits (1977-2040, barycentric, ICRF); the mean
 //    elements are only the fallback, and the Galilean moons, Titan, Triton and Charon exist only with the ephemeris (no fallback elements).
 //    GM values are from Horizons OBJ_DATA (planet-only GM for the planets); the new moons' radii are Horizons mean radii.
 //  - Radii: IAU/JPL mean radii (https://ssd.jpl.nasa.gov/planets/phys_par.html). GM = G M with the masses on that page; Sun and Moon use GM directly.

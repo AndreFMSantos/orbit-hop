@@ -40,7 +40,7 @@ inline constexpr std::array<BodyFacts, 18> kBodyFacts = {{
      {"The only place known to have life. About 71 % of the surface is covered by water.",
       "Its axis is tilted by 23.4 degrees, which is what makes the seasons.",
       "The Moon's pull raises the tides, and slowly moves the Moon about 3.8 cm further away every year.", ""},
-     "Day map, clouds and city lights (seen on the night side) from Solar System Scope, based on NASA data. The clouds are one fixed picture, not today's weather."},
+     "16K/24K NASA Blue Marble day map and 43K NASA Black Marble city lights (Solar System Scope 8K fallback), plus optional near-real-time global satellite clouds within 3 days of today (static map offline or on other dates)."},
     {"moon",
      {"Earth's only natural satellite, with a radius about 27 % of Earth's.",
       "It turns once for every lap round the Earth, so the same face always looks at us.",
@@ -118,6 +118,78 @@ inline constexpr std::array<BodyFacts, 18> kBodyFacts = {{
 // nullptr for a name that has no entry
 inline const BodyFacts* body_facts(std::string_view name) {
   for (const BodyFacts& f : kBodyFacts) if (f.name == name) return &f;
+  return nullptr;
+}
+
+struct ProbeFacts {
+  std::string_view key;
+  std::string_view purpose;
+  std::array<std::string_view, 3> findings;
+  std::array<std::string_view, 2> curiosities;
+  std::string_view status;
+};
+
+inline constexpr std::array<ProbeFacts, 7> kProbeFacts = {{
+    {"voyager1",
+     "Launched to study Jupiter and Saturn up close, then continue outward to explore the edge of the Sun's magnetic bubble (the heliosphere) and interstellar space.",
+     {"Discovered active sulfur volcanoes on Jupiter's moon Io and a thin ring around Jupiter (1979).",
+      "Revealed Saturn's complex ring structure and Titan's thick nitrogen haze (1980).",
+      "Became the first human-made object to enter interstellar space (August 2012)."},
+     {"In 1990 it turned its camera back from 6 billion km to capture the 'Pale Blue Dot' portrait of Earth.",
+      "Carries the Golden Record, a gold-plated copper disc of Earth's sounds, music and greetings, and still phones home on ~20 W of radio power."},
+     "Still operating on decaying plutonium-238 RTGs, more than 160 au from the Sun."},
+    {"voyager2",
+     "Took advantage of a rare 176-year alignment of the outer planets to perform the 'Grand Tour' of Jupiter, Saturn, Uranus and Neptune, before heading into interstellar space.",
+     {"Still the only spacecraft ever to visit Uranus (1986) and Neptune (1989), discovering 11 moons at Uranus and 6 at Neptune.",
+      "Observed active nitrogen geysers on Neptune's moon Triton and the Great Dark Spot storm.",
+      "Crossed the heliopause into interstellar space in November 2018."},
+     {"Launched 16 days before Voyager 1, but took a slower trajectory so it could visit all four giant planets.",
+      "Like Voyager 1, it carries a Golden Record and communicates across more than 18 light-hours via NASA's Deep Space Network."},
+     "Still operating in interstellar space, heading south of the ecliptic plane."},
+    {"newhorizons",
+     "Built to make the first close-up reconnaissance of the Pluto-Charon system and then explore an ancient icy world deeper in the Kuiper Belt.",
+     {"Revealed Pluto's vast nitrogen-ice plain (Sputnik Planitia, the bright 'heart'), water-ice mountains and thin blue haze (July 2015).",
+      "Discovered Charon's dark reddish north pole (Mordor Macula) and giant canyon system.",
+      "Flew past the contact-binary Kuiper Belt object Arrokoth (2019), the most distant world ever visited."},
+     {"Left Earth at 16.26 km/s, passing the Moon's orbit in just 9 hours and reaching Jupiter in 13 months.",
+      "Carries a small portion of the ashes of Clyde Tombaugh, who discovered Pluto in 1930."},
+     "Cruising through the outer Kuiper Belt, measuring the dust and plasma environment."},
+    {"parker",
+     "Designed to 'touch the Sun' by flying directly through the solar corona to uncover why it is hundreds of times hotter than the solar surface and how the solar wind is accelerated.",
+     {"Became the first spacecraft to fly inside the Sun's Alfven critical surface (the true corona) in April 2021.",
+      "Discovered magnetic 'switchbacks' (sudden S-shaped kinks in the solar magnetic field) that help energise the solar wind.",
+      "Used seven Venus gravity assists to tighten its orbit to within 6.1 million km of the solar surface."},
+     {"The fastest human-made object in history, peaking near 692,000 km/h (about 192 km/s) at perihelion.",
+      "Protected by an 11.4 cm carbon-composite heat shield that faces ~1,400 C while keeping the instruments near room temperature."},
+     "In its close solar science orbits; ephemeris in the app runs through 2030-01-01."},
+    {"jwst",
+     "The premier infrared space observatory, stationed in a halo orbit around the Sun-Earth L2 point (1.5 million km beyond Earth) to see the first galaxies, star nurseries and exoplanet atmospheres.",
+     {"Detected the earliest and most distant galaxies ever observed, shining less than 300 million years after the Big Bang.",
+      "Measured detailed chemical spectra (water, CO2, methane) in the atmospheres of distant exoplanets.",
+      "Imaged star-forming dust pillars and planetary rings in sharp mid- and near-infrared detail."},
+     {"Its 6.5 m primary mirror consists of 18 gold-coated beryllium hexagons that unfolded in space like origami.",
+      "A five-layer tennis-court-sized sunshield keeps the telescope below -220 C (and MIRI at -266 C) while the sunlit side reaches ~85 C."},
+     "Operating at Sun-Earth L2; ephemeris in the app runs through 2031-11-16."},
+    {"iss",
+     "A permanently crewed orbital laboratory ~420 km above Earth, built by five space agencies to study microgravity biology, materials, Earth observation and long-duration human spaceflight.",
+     {"Continuously inhabited by rotating international crews since November 2000.",
+      "Hosted thousands of microgravity experiments in medicine, fluid physics, combustion and Earth climate monitoring.",
+      "Demonstrated closed-loop water recycling and life-support systems essential for future deep-space missions."},
+     {"Orbits Earth roughly every 92 minutes (~7.66 km/s), so astronauts see 16 sunrises and 16 sunsets every day.",
+      "Spans 109 metres end-to-end with a pressurised volume comparable to a six-bedroom house, assembled across more than 40 flights."},
+     "In active Low Earth Orbit; tracked via CelesTrak TLEs and SGP4."},
+    {"hubble",
+     "A 2.4-metre optical and ultraviolet space telescope placed above Earth's blurring atmosphere to measure the expansion of the universe, galaxy evolution and planetary weather.",
+     {"Pinned down the Hubble constant (cosmic expansion rate) and helped confirm that the expansion is accelerating under dark energy.",
+      "Captured the Hubble Deep Field images, revealing thousands of infant galaxies in seemingly empty patches of sky.",
+      "Confirmed supermassive black holes in galactic cores and tracked storms on Jupiter, Saturn and Pluto's moons."},
+     {"Serviced five times in orbit by Space Shuttle astronauts (1993-2009), starting with corrective optics to fix its spherical mirror flaw.",
+      "Has made well over 1.6 million observations since 1990 from Low Earth Orbit (~465 km altitude in 2026)."},
+     "Still observing in Low Earth Orbit; tracked via CelesTrak TLEs and SGP4."},
+}};
+
+inline const ProbeFacts* probe_facts(std::string_view key) {
+  for (const ProbeFacts& f : kProbeFacts) if (f.key == key) return &f;
   return nullptr;
 }
 

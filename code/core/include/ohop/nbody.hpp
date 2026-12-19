@@ -156,7 +156,7 @@ class Run {
   }
   const time::Epoch& time() const { return sys_.time(); }
   const System& system() const { return sys_; }
-  size_t history_size() const { return hist_.size(); }  // bounded: history_s / cadence + 2 at most, whatever the run length
+  size_t history_size() const { return hist_.size(); }  // bounded whatever the run length: history_s / cadence + 2, plus one short step per advance_to() inside the window
   double history_s() const { return history_s_; }
   // How many times a full history was asked for a time older than it holds (the answer was the oldest state): the caller says so instead of drawing it silently
   long clamped_queries() const { return clamped_; }

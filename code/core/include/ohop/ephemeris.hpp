@@ -1,6 +1,7 @@
 #pragma once
 // Reader and evaluator for the baked Chebyshev ephemeris (tools/bake_ephemeris.py, file layout described there).
 // States are relative to the series' centre (the solar-system barycentre or a planet), ICRF axes, SI units on output.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -62,8 +63,17 @@ class Ephemeris {
   }
 
   // validity range shared by all series, as epochs
-  time::Epoch begin() const { return {series_[0].t0, 0.0}; }
-  time::Epoch end() const { const Series& s = series_[0]; return {s.t0 + int64_t(double(s.nseg) * s.seg_s), 0.0}; }
+  // (segment lengths differ, so each series overshoots the baked span by a different amount: the shared range is the intersection)
+  time::Epoch begin() const {
+    int64_t t = series_[0].t0;
+    for (const Series& s : series_) t = std::max(t, s.t0);
+    return {t, 0.0};
+  }
+  time::Epoch end() const {
+    int64_t t = INT64_MAX;
+    for (const Series& s : series_) t = std::min(t, s.t0 + int64_t(double(s.nseg) * s.seg_s));
+    return {t, 0.0};
+  }
   bool covers(const time::Epoch& e) const { return time::diff(e, begin()) >= 0 && time::diff(end(), e) >= 0; }
 
   // state of series i relative to its centre, m and m/s; false if e is outside the baked span (never extrapolates)

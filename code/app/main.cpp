@@ -47,6 +47,8 @@ static void usage() {
       "  --ui-size WxH                   with --window-shot: render at exactly this size (layout checks), --ui-scale S: pretend this monitor content scale\n"
       "  --window-shot is deterministic: the fixed date (like --shot) and physical lighting unless --date / --auto-exposure; only the interactive window starts at today's date\n"
       "                                  with automatic exposure. Esc closes the top-most panel (popup, explanation, date field, Travel / What if card, Advanced), then quits\n"
+      "        --event 1..8                 jump to a probe flyby (1 Voyager 1 at Jupiter ... 6 Voyager 2 at Neptune ... 8 New Horizons at Pluto)\n"
+      "        --view probes                frame every probe that exists at the date\n"
       "        --view planet|moons|system   frame the camera for a view (3 R / the moons' orbits / Neptune's orbit about the Sun) for the window's aspect\n"
       "        --lat DEG --lon DEG       camera position in the body's frame (latitude from its equator towards its north pole, longitude from the ICRF x axis projected on the equator, east positive)\n"
       "        --inc DEG --node DEG --phase DEG   the same position given as a point on a circle (inclination to the ICRF equator, node, phase along it; legacy)\n"
@@ -83,6 +85,31 @@ static void draw_overlay(std::vector<uint8_t>& rgb, int w, int h, const Session&
     const uint8_t c[3] = {uint8_t(moon ? 96 : 112), uint8_t(moon ? 176 : 208), uint8_t(moon ? 255 : 112)};
     for (size_t i = 1; i < l.pts.size(); ++i)
       if (l.pts[i - 1].ok && l.pts[i].ok) draw_line(rgb, w, h, l.pts[i - 1].x, l.pts[i - 1].y, l.pts[i].x, l.pts[i].y, c, 0.6f);
+  }
+  for (const OverlayLine& l : ov.paths) {
+    const uint8_t c[3] = {255, 216, 96};
+    for (size_t i = 1; i < l.pts.size(); ++i)
+      if (l.pts[i - 1].ok && l.pts[i].ok) draw_line(rgb, w, h, l.pts[i - 1].x, l.pts[i - 1].y, l.pts[i].x, l.pts[i].y, c, float(l.rgba >> 24) / 255.0f);
+  }
+  for (const OverlayProbe& p : ov.probes) {
+    const uint8_t c[3] = {255, 216, 96};
+    const float r = 7;
+    draw_line(rgb, w, h, p.x, p.y - r, p.x + r, p.y, c, 0.9f); draw_line(rgb, w, h, p.x + r, p.y, p.x, p.y + r, c, 0.9f);
+    draw_line(rgb, w, h, p.x, p.y + r, p.x - r, p.y, c, 0.9f); draw_line(rgb, w, h, p.x - r, p.y, p.x, p.y - r, c, 0.9f);
+  }
+  for (const OverlayProbe& p : ov.sats) {
+    const uint8_t c[3] = {112, 224, 255};
+    const float r = 7;
+    draw_line(rgb, w, h, p.x, p.y - r, p.x + r, p.y, c, 0.9f); draw_line(rgb, w, h, p.x + r, p.y, p.x, p.y + r, c, 0.9f);
+    draw_line(rgb, w, h, p.x, p.y + r, p.x - r, p.y, c, 0.9f); draw_line(rgb, w, h, p.x - r, p.y, p.x, p.y - r, c, 0.9f);
+  }
+  for (const OverlayProbe& p : ov.landmarks) {
+    const uint8_t c[3] = {144, 240, 128};
+    const float r = 5;
+    for (int k = 0; k < 24; ++k) {
+      const float a0 = 2 * 3.14159265f * k / 24, a1 = 2 * 3.14159265f * (k + 1) / 24;
+      draw_line(rgb, w, h, p.x + r * std::cos(a0), p.y + r * std::sin(a0), p.x + r * std::cos(a1), p.y + r * std::sin(a1), c, 0.9f);
+    }
   }
   for (const OverlayLabel& l : ov.labels) {
     if (!l.marker && !l.show_text) continue;
@@ -196,6 +223,7 @@ int main(int argc, char** argv) {
   float bloom = 0;
   double at = -1, fps = 30;
   std::string body_name, date_str, view_name, ui_open;
+  int event_no = 0;
   int force_w = 0, force_h = 0;
   bool dist_given = false;
   double ui_content = 0;
@@ -255,6 +283,7 @@ int main(int argc, char** argv) {
     else if (a == "--lat") { num(t); cam_args.lat = std::clamp(t, -90.0, 90.0) * M_PI / 180; cam_args.lat_given = true; }
     else if (a == "--lon") { num(t); cam_args.lon = t * M_PI / 180; cam_args.lon_given = true; }
     else if (a == "--view" && i + 1 < argc) view_name = argv[++i];
+    else if (a == "--event" && i + 1 < argc) event_no = std::atoi(argv[++i]);
     else if (a == "--ui" && i + 1 < argc) ui_open = argv[++i];
     else if (a == "--ui-size" && i + 1 < argc) { if (std::sscanf(argv[++i], "%dx%d", &force_w, &force_h) != 2 || force_w < 200 || force_h < 200) { std::fprintf(stderr, "--ui-size needs WxH\n"); return 2; } }
     else if (a == "--ui-scale") num(ui_content);
@@ -282,7 +311,15 @@ int main(int argc, char** argv) {
   if (const int rc = apply_start_date(ses, date_str, interactive, current_utc_epoch())) return rc;
   cam_args.over = over; cam_args.over_lat = over_lat; cam_args.over_lon = over_lon;
   if (const int rc = place_camera(ses, cam_args)) return rc;
-  if (!view_name.empty()) {  // after the body, date and camera direction: only the distance changes
+  if (event_no != 0) {
+    if (event_no < 1 || event_no > int(events::all().size())) { std::fprintf(stderr, "--event needs 1..%zu\n", events::all().size()); return 2; }
+    ses.set_aspect(double(w) / h);
+    if (const std::string why = ses.jump_to(events::all()[size_t(event_no - 1)]); !why.empty()) { std::fprintf(stderr, "--event %d: %s\n", event_no, why.c_str()); return 2; }
+  }
+  if (view_name == "probes") {
+    ses.set_aspect(double(w) / h);
+    ses.frame_probes(double(w) / h);
+  } else if (!view_name.empty()) {  // after the body, date and camera direction: only the distance changes
     const views::View v = view_name == "planet" ? views::View::Planet : view_name == "moons" ? views::View::Moons : view_name == "system" ? views::View::System : views::View(-1);
     if (int(v) < 0) { std::fprintf(stderr, "--view needs planet, moons or system\n"); return 2; }
     const std::string why = ses.go_to(v, double(w) / h, true);
@@ -378,8 +415,11 @@ int main(int argc, char** argv) {
     WindowOptions wo;
     wo.shader_dir = shader_dir;
     wo.session = ses;
-    wo.fit_view = !dist_given && view_name.empty();
-    if (window_shot.empty()) wo.session.auto_exposure = true;  // the interactive window meters the object in focus (aesthetic, switchable in Advanced); --window-shot stays physical like --shot unless --auto-exposure
+    wo.fit_view = !dist_given && view_name.empty() && event_no == 0;
+    if (window_shot.empty()) {
+      wo.session.auto_exposure = true;  // the interactive window meters the object in focus (aesthetic, switchable in Advanced); --window-shot stays physical like --shot unless --auto-exposure
+      wo.session.live_clouds = true;
+    }
     wo.validate = validate || stress > 0;
     wo.width = w;
     wo.height = h;

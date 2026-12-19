@@ -22,8 +22,16 @@ class Offscreen {
   void load_sky(const sky::Skymap& m) { r_.set_sky(m); }
   double sky_texel_angle() const { return r_.sky_texel_angle(); }
   void set_surface(const sky::Skymap* m) { r_.set_surface(m); }
+  void set_surface_srgb(const surface::SrgbMap* m) { r_.set_surface_srgb(m); }
+  void set_surface_tiles(const surface::LoadedSrgbTiles* t) { r_.set_surface_tiles(t); }
+  void set_night_tiles(const surface::LoadedSrgbTiles* t) { r_.set_night_tiles(t); }
+  bool has_surface_tiles() const { return r_.has_surface_tiles(); }
+  bool has_night_tiles() const { return r_.has_night_tiles(); }
+  double tiles_texel_angle() const { return r_.tiles_texel_angle(); }
   double surface_texel_angle() const { return r_.surface_texel_angle(); }
+  uint32_t max_texture_dim() const { return r_.max_texture_dim(); }
   bool set_body_texture(int layer, const sky::Skymap& m) { return r_.set_body_texture(layer, m); }
+  bool set_body_texture_srgb(int layer, const surface::SrgbMap& m) { return r_.set_body_texture_srgb(layer, m); }
   Shot render(const SceneParams& p, float exposure, int w, int h) {
     PostParams post;
     post.exposure = exposure;
@@ -35,6 +43,7 @@ class Offscreen {
   void set_bloom(float b) { bloom_ = b; }
   void set_hdr10(bool on) { hdr10_ = on; }
   void set_extra(int which, const sky::Skymap* m) { r_.set_extra(which, m); }
+  void set_extra_srgb(int which, const surface::SrgbMap* m) { r_.set_extra_srgb(which, m); }
 
  private:
   Context& c_;

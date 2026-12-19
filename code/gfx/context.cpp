@@ -61,7 +61,21 @@ Context::Context(const ContextOptions& opt) {
   if (surface) sel.set_surface(surface);
   else sel.defer_surface_initialization();
   sel.set_minimum_version(1, 3).set_required_features_13(f13).prefer_gpu_device_type(vkb::PreferredDeviceType::discrete);
+  {
+    VkPhysicalDeviceFeatures req{};
+    req.samplerAnisotropy = VK_TRUE;
+    sel.set_required_features(req);
+  }
   auto pd = sel.select();
+  if (!pd) {
+    vkb::PhysicalDeviceSelector sel2(*inst);
+    if (surface) sel2.set_surface(surface);
+    else sel2.defer_surface_initialization();
+    sel2.set_minimum_version(1, 3).set_required_features_13(f13).prefer_gpu_device_type(vkb::PreferredDeviceType::discrete);
+    pd = sel2.select();
+  } else {
+    max_anisotropy = std::min(8.0f, pd->properties.limits.maxSamplerAnisotropy);
+  }
   must(bool(pd), "physical device", pd ? "" : pd.error().message());
   phys = pd->physical_device;
   props = pd->properties;

@@ -32,7 +32,7 @@ using quat::from_bases;
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kHalfPi = 0.5 * kPi;
-constexpr double kMaxDistance = 150.0 * 1.495978707e11;  // m (150 au)
+constexpr double kMaxDistance = 800.0 * 1.495978707e11;  // m (800 au: Voyager 1 is 219 au out at the end of 2039, which a 40 deg view fits from 692 au)
 constexpr double kMinRadii = 1.2;                         // closest approach, in radii of the focus body (altitude 0.2 R: surface detail still readable, no limb/ring artefacts)
 
 // position on a circular orbit of radius r: inclination to the equator plane (z = ICRF north), longitude of the ascending node, and

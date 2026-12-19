@@ -9,6 +9,10 @@
 #include <vector>
 #include <string>
 
+#include "ohop/events.hpp"
+#include "ohop/landmarks.hpp"
+#include "ohop/probes.hpp"
+#include "ohop/satellites.hpp"
 #include "ohop/atmosphere.hpp"
 #include "ohop/bodies.hpp"
 #include "ohop/rings.hpp"
@@ -94,6 +98,20 @@ class Session {
   std::vector<ContextTexture> ctx_tex = std::vector<ContextTexture>(64);
   // physical effects, each switchable for comparison (all on by default)
   bool aberration = true, doppler = true, light_time = true, eclipses = true, show_rings = true, atmospheres = true;
+  bool show_probes = true;  // markers and paths of the deep-space probes
+  bool show_landmarks = true;  // historic and active surface mission pins (Moon, Mars, Venus, Titan)
+  bool live_clouds = false;    // near-real-time satellite clouds for Earth within +/-3 days of today (window default: on; headless/tests stay deterministic)
+  bool live_clouds_active = false;
+  std::string live_clouds_stamp;
+  enum class EarthQuality { Q8K = 0, Q16K = 1, Q24K = 2 };
+  EarthQuality earth_quality = EarthQuality::Q24K;
+  bool surf_tiled = false;
+  bool night_tiled = false;
+  int probe_card = -1;      // the probe whose card is open (index in probes::catalogue()), -1 = none
+  int focus_probe = -1;     // the probe currently orbited by the camera, -1 = orbiting `body`
+  int sat_card = -1;        // the LEO satellite whose card is open (index in satellites::catalogue()), -1 = none
+  int focus_sat = -1;       // the LEO satellite currently orbited by the camera, -1 = not orbiting a satellite
+  int landmark_card = -1;   // the surface mission whose card is open (index in landmarks::catalogue()), -1 = none
   double night_gain = 0, cloud_strength = 0;              // set by apply_textures() for the focus body (Earth)
   double earth_night_gain = 0, earth_cloud_strength = 0;  // kept across focus changes so Earth keeps clouds & lights as a context body
   bool look_back = false;  // rear view during a hop
@@ -131,6 +149,7 @@ class Session {
       run_ = std::make_shared<nbody::Run>(nbody::System::from_catalogue(epoch, mass_scale), kWhatifHistoryS);
       seen_clamped_ = 0;
       bodies::set_override([](void* ctx, int idx, const time::Epoch& t, kepler::State& out) { return static_cast<nbody::Run*>(ctx)->state(idx, t, out); }, run_.get());
+      if (cam.distance > max_distance()) { cancel_transition(); zoom_goal_ = 0; cam.distance = max_distance(); }  // beyond the history: come in at once
     } else {
       bodies::set_override(nullptr, nullptr);
       run_.reset();
@@ -222,13 +241,52 @@ class Session {
 
   const bodies::Body& current() const { return bodies::catalogue()[size_t(body)]; }
   double distance_radii() const { return cam.distance / current().radius; }
-  double min_distance() const { return orbitcam::kMinRadii * current().radius; }
-  void set_distance_radii(double d) { cam.distance = std::clamp(d * current().radius, min_distance(), orbitcam::kMaxDistance); zoom_goal_ = 0; framed_.on = false; cancel_transition(); }
+  double min_distance() const {
+    kepler::State st;
+    if (sat_focus_state(st)) return 1.0e4;    // 10 km minimum around a LEO satellite
+    if (probe_focus_state(st)) return 1.0e5;  // 100 km minimum around a probe marker
+    return orbitcam::kMinRadii * current().radius;
+  }
+  // how far the camera may go: 800 au, but 150 au in a what-if run, whose 30 h history is the light time of the bodies it must draw
+  double max_distance() const { return whatif() ? 150.0 * bodies::kAu : orbitcam::kMaxDistance; }
+  void set_distance_radii(double d) { cam.distance = std::clamp(d * current().radius, min_distance(), max_distance()); zoom_goal_ = 0; framed_.on = false; cancel_transition(); }
 
   // ---- camera: focus, frame, pose ----------------------------------------------------------------------------------------------------------
-  // Zooming out moves the focus from the body to the Sun and turns the frame from the body's pole to the ecliptic, both with the weight w.
-  double system_w() const { return current().parent < 0 ? 0.0 : orbitcam::system_weight(cam.distance, sun_distance()); }
-  orbitcam::Frame body_frame() const { return orbitcam::frame_from_pole(orbitcam::body_pole(body, epoch)); }
+  bool probe_focus_state(kepler::State& st) const {
+    return mode == Mode::Orbit && focus_probe >= 0 && probes::active() &&
+           probes::active()->state(focus_probe, epoch, st);
+  }
+  bool sat_focus_state(kepler::State& st, bool* approx = nullptr) const {
+    return mode == Mode::Orbit && focus_sat >= 0 && satellites::active() &&
+           satellites::active()->state_barycentric(focus_sat, epoch, st, approx);
+  }
+  // Zooming out moves the focus from the body (or focused probe/satellite) to the Sun and turns the frame to the ecliptic, both with weight w.
+  double system_w() const {
+    kepler::State st;
+    if (sat_focus_state(st)) return orbitcam::system_weight(cam.distance, norm(bodies::position(0, epoch) - st.r));
+    if (probe_focus_state(st)) return orbitcam::system_weight(cam.distance, norm(bodies::position(0, epoch) - st.r));
+    return current().parent < 0 ? 0.0 : orbitcam::system_weight(cam.distance, sun_distance());
+  }
+  orbitcam::Frame body_frame() const {
+    kepler::State st;
+    if (sat_focus_state(st)) {
+      const int earth = bodies::find("earth");
+      if (earth >= 0) {
+        const kepler::State es = bodies::state(earth, epoch);
+        const Vec3 r = st.r - es.r, v = st.v - es.v, h = cross(r, v);
+        if (norm(r) > 1.0 && norm(h) > 1.0) {
+          orbitcam::Frame f;
+          f.x = normalize(r);
+          f.z = normalize(h);
+          f.y = normalize(cross(f.z, f.x));
+          return f;
+        }
+      }
+      return orbitcam::frame_from_pole(bodies::ecliptic_to_icrf({0, 0, 1}));
+    }
+    if (probe_focus_state(st)) return orbitcam::frame_from_pole(bodies::ecliptic_to_icrf({0, 0, 1}));
+    return orbitcam::frame_from_pole(orbitcam::body_pole(body, epoch));
+  }
   orbitcam::Frame frame() const {
     const double w = system_w();
     const orbitcam::Frame f = body_frame();
@@ -243,11 +301,13 @@ class Session {
   Vec3 camera_position() const {
     Vec3 pos = focus_position() + orbitcam::pose(cam, frame()).rel;
     const auto& cat = bodies::catalogue();
+    const int earth_idx = focus_sat >= 0 ? bodies::find("earth") : -1;
     for (int pass = 0; pass < 4; ++pass) {  // a moon's push can land inside its planet: a few passes settle it
       bool moved = false;
       for (size_t i = 0; i < cat.size(); ++i) {
         const Vec3 bp = bodies::position(int(i), epoch), v = pos - bp;
-        const double r = norm(v), lim = orbitcam::kMinRadii * cat[i].radius;
+        const double min_r = (int(i) == earth_idx) ? 1.02 : orbitcam::kMinRadii;
+        const double r = norm(v), lim = min_r * cat[i].radius;
         if (r >= lim) continue;
         pos = bp + lim * (r > 0 ? (1.0 / r) * v : Vec3{1, 0, 0});
         moved = true;
@@ -280,7 +340,7 @@ class Session {
   bool hop_pending() const { return hop_dest_ >= 0; }  // a hop is waiting for the camera to come in to the planet before it aligns
 
   // Distance from the focus of a view (m), for a window of this aspect ratio and the session's field of view. Planet: 3 R. Moons: the planet's
-  // outermost moon orbit (apoapsis + the moon's radius) fits. System: Neptune's orbit about the Sun fits (limited to 150 au: a very tall window shows
+  // outermost moon orbit (apoapsis + the moon's radius) fits. System: Neptune's orbit about the Sun fits (limited to max_distance(): a very tall window shows
   // slightly less than all of it).
   // The reference latitude the classification and the line fade use (the default camera latitude); go_to fits at the camera's own latitude.
   static constexpr double kReferenceLat = 0.4;
@@ -319,7 +379,7 @@ class Session {
         d = std::clamp(d, 2.0 * view_distance(views::View::Planet, aspect, lat), 0.25 * sys);
       }
     }
-    return std::clamp(d, min_distance(), orbitcam::kMaxDistance);
+    return std::clamp(d, min_distance(), max_distance());
   }
   // the view the camera is in, by its actual (displayed) distance: the nearest view in log distance. aspect <= 0: the last one used.
   views::View current_view(double aspect = 0) const {
@@ -334,7 +394,13 @@ class Session {
   // reason it cannot (a body without moons has no Moons view); then nothing has changed. With a moon selected the Moons view selects and focuses its parent.
   std::string go_to(views::View v, double aspect, bool instant = false) {
     if (mode != Mode::Orbit) return "not during a hop";
+    if (v == views::View::Planet && (focus_probe >= 0 || focus_sat >= 0)) {
+      focus_probe = -1; probe_card = -1;
+      focus_sat = -1; sat_card = -1;
+    }
     if (v == views::View::Moons) {
+      focus_probe = -1;
+      focus_sat = -1;
       if (!has_moons()) return moons_unavailable();
       if (!own_moons()) select(current().parent);
     }
@@ -355,13 +421,37 @@ class Session {
     cam.lon = orbitcam::wrap_lon(std::atan2(dot(s, f.y), dot(s, f.x)) - offset);
     cam.great_circle = {0, 0, 0};
   }
+  // a cut to another focus (no teleport settle): jumps to dates and framings
+  void jump_camera_(int idx) {
+    cancel_transition();
+    glide_.stop();
+    framed_ = FramedKey{};
+    probe_card = -1;
+    focus_probe = -1;
+    sat_card = -1;
+    focus_sat = -1;
+    landmark_card = -1;
+    body = idx;
+    zoom_goal_ = 0;
+    cam.log_off = 0; cam.q_off = quat::Q{};
+    recentre();
+  }
+  // distance at which a sphere of radius `extent` about the focus fits what the UI bars leave of the window
+  double fit_free_(double extent, double aspect) const {
+    const double free_k = 1.0 - 2.0 * ui_inset, tv = std::tan(0.5 * fov_deg * M_PI / 180) * free_k;
+    return views::fit_distance(extent, 2.0 * std::atan(tv), aspect / free_k);
+  }
   // look from `dir` (ICRF, any length) about the focus; the legacy --inc/--node/--phase and --over land here
   void set_direction(Vec3 dir) { orbitcam::set_direction(cam, frame(), dir); }
 
   // Teleport. At w = 0: same distance in body radii and same view direction at the first frame, then the view settles on the new target. In the
   // blended views (w > 0): the camera stays where it is in space and only the view eases to the new focus (the target keeps its distance in metres).
   void select(int idx) {
-    if (idx == body || idx < 0 || mode != Mode::Orbit) return;
+    if (idx >= 0 && mode == Mode::Orbit) { probe_card = -1; sat_card = -1; landmark_card = -1; }
+    const bool was_craft = focus_probe >= 0 || focus_sat >= 0;
+    if (idx < 0 || mode != Mode::Orbit || (idx == body && !was_craft)) return;
+    focus_probe = -1;
+    focus_sat = -1;
     cancel_transition();
     const double w_old = system_w();
     const orbitcam::Pose before = pose();       // includes a settle still running
@@ -372,17 +462,141 @@ class Session {
     cam.log_off = 0; cam.q_off = quat::Q{};
     glide_.stop();
     if (w_old > 0) {
-      cam.distance = std::clamp(d_m, min_distance(), orbitcam::kMaxDistance);
+      cam.distance = std::clamp(d_m, min_distance(), max_distance());
       const orbitcam::Frame f = frame();
       orbitcam::set_direction(cam, f, pos_old - focus_position());
       orbitcam::Pose here = before;
       here.rel = pos_old - focus_position();
       orbitcam::teleport(cam, here, 1.0, cam.distance, 1.0, f);  // radii of 1 m: displayed distance in metres is kept
     } else {
-      cam.distance = std::clamp(d_radii * current().radius, min_distance(), orbitcam::kMaxDistance);
+      cam.distance = std::clamp(d_radii * current().radius, min_distance(), max_distance());
       face_sun();
       orbitcam::teleport(cam, before, r_old, cam.distance, current().radius, frame());
     }
+  }
+
+  // ---- probes (v2) ---------------------------------------------------------------------------------------------------------------------------
+  // Set the date to a flyby, stop time, and look at the planet from the side, far enough for the probe to be in the picture
+  // Returns "" or why not (and then nothing changes)
+  std::string jump_to(const events::Event& e) {
+    if (mode != Mode::Orbit) return "not during a trip";
+    if (const std::string why = event_unavailable(e); !why.empty()) return why;
+    const int planet = bodies::find(e.body);
+    if (experiment) whatif_end(view_aspect_);
+    set_epoch(e.when());
+    paused = true;
+    show_probes = true;
+    jump_camera_(planet);
+    const probes::Probes* data = probes::active();
+    kepler::State st;
+    if (!data || !data->state(e.probe, epoch, st)) return "";
+    const Vec3 rel = st.r - focus_position();
+    set_distance_radii(std::max(5.0, fit_free_(1.6 * norm(rel), view_aspect_) / current().radius));  // room for the bars
+    Vec3 side = cross(rel, bodies::ecliptic_to_icrf({0, 0, 1}));
+    if (dot(side, bodies::position(0, epoch) - focus_position()) < 0) side = -1.0 * side;  // from the side the Sun lights
+    set_direction(normalize(side));
+    return "";
+  }
+  // Focus and orbit a probe (when it has data at the current epoch), easing the camera smoothly to a comfortable distance around it.
+  void select_probe(int p) {
+    if (mode != Mode::Orbit || p < 0 || p >= int(probes::catalogue().size())) return;
+    if (experiment) whatif_end(view_aspect_);
+    show_probes = true;
+    probe_card = p;
+    sat_card = -1;
+    focus_sat = -1;
+    landmark_card = -1;
+    kepler::State st;
+    if (!probes::active() || !probes::active()->state(p, epoch, st)) return;
+    cancel_transition();
+    glide_.stop();
+    framed_ = FramedKey{};
+    const orbitcam::Pose before = pose();
+    const Vec3 pos_old = focus_position() + before.rel;
+    focus_probe = p;
+    zoom_goal_ = 0;
+    cam.log_off = 0; cam.q_off = quat::Q{};
+    const double sun_d = norm(st.r - bodies::position(0, epoch));
+    const double target_d = std::clamp(0.03 * sun_d, 2.0e9, 2.0 * bodies::kAu);
+    const orbitcam::Frame f = frame();
+    const Vec3 to_cam = pos_old - st.r;
+    const double d_here = norm(to_cam);
+    cam.distance = std::clamp(d_here > 1e5 ? d_here : target_d, min_distance(), max_distance());
+    if (d_here > 1e5) orbitcam::set_direction(cam, f, to_cam);
+    else {
+      Vec3 side = cross(st.r - bodies::position(0, epoch), bodies::ecliptic_to_icrf({0, 0, 1}));
+      if (norm(side) < 1e-6) side = {1, 0, 0};
+      orbitcam::set_direction(cam, f, normalize(side));
+    }
+    ease_to_(target_d, false);
+  }
+  // Focus and orbit a LEO satellite (ISS, Hubble) above Earth.
+  void select_sat(int k) {
+    if (mode != Mode::Orbit || k < 0 || k >= int(satellites::catalogue().size())) return;
+    if (experiment) whatif_end(view_aspect_);
+    show_probes = true;
+    sat_card = k;
+    probe_card = -1;
+    focus_probe = -1;
+    landmark_card = -1;
+    kepler::State st;
+    if (!satellites::active() || !satellites::active()->state_barycentric(k, epoch, st)) return;
+    cancel_transition();
+    glide_.stop();
+    framed_ = FramedKey{};
+    const orbitcam::Pose before = pose();
+    const Vec3 pos_old = focus_position() + before.rel;
+    const int earth = bodies::find("earth");
+    if (earth >= 0) body = earth;
+    focus_sat = k;
+    zoom_goal_ = 0;
+    cam.log_off = 0; cam.q_off = quat::Q{};
+    const double target_d = 1.8e6;  // ~1,800 km so Earth's limb and orbital ring frame cleanly
+    const orbitcam::Frame f = frame();
+    const Vec3 to_cam = pos_old - st.r;
+    const double d_here = norm(to_cam);
+    cam.distance = std::clamp(d_here > 1e4 ? std::min(d_here, 12.0 * target_d) : target_d, min_distance(), max_distance());
+    orbitcam::set_direction(cam, f, normalize(0.90 * f.x - 0.43 * f.y));
+    ease_to_(target_d, false);
+  }
+  // Focus a surface mission (landmark): opens its card, switches to its body if needed, rotates camera to face the site, and eases to Planet view.
+  void select_landmark(int idx) {
+    if (mode != Mode::Orbit || idx < 0 || idx >= int(landmarks::catalogue().size())) return;
+    if (experiment) whatif_end(view_aspect_);
+    show_landmarks = true;
+    probe_card = -1;
+    sat_card = -1;
+    focus_probe = -1;
+    focus_sat = -1;
+    const int b_idx = bodies::find(landmarks::catalogue()[size_t(idx)].body);
+    if (b_idx >= 0 && b_idx != body) {
+      select(b_idx);
+      cam.log_off = 0;
+      cam.q_off = quat::Q{};
+    }
+    landmark_card = idx;
+    Vec3 n_icrf;
+    if (landmarks::exists_at(idx, epoch) && landmarks::surface_normal_icrf(idx, epoch, n_icrf)) {
+      cancel_transition();
+      glide_.stop();
+      framed_ = FramedKey{};
+      orbitcam::set_direction(cam, frame(), n_icrf);
+      ease_to_(view_distance(views::View::Planet, view_aspect_, cam.lat), false);
+    }
+  }
+  // Look at the Sun from above the planets' plane, far enough for every probe that exists at this date
+  void frame_probes(double aspect) {
+    if (mode != Mode::Orbit) return;
+    if (experiment) whatif_end(aspect);
+    show_probes = true;
+    jump_camera_(0);
+    double far = 31.0 * bodies::kAu;  // at least out to Neptune
+    for (int p = 0; probes::active() && p < int(probes::catalogue().size()); ++p) {
+      kepler::State st;
+      if (probes::active()->state(p, epoch, st)) far = std::max(far, norm(st.r - focus_position()));
+    }
+    set_distance_radii(fit_free_(far, aspect) / current().radius);
+    set_direction(bodies::ecliptic_to_icrf({0, 0, 1}));
   }
 
   // A body picked by a click: select() (the camera does not jump) and then the ordinary Planet-view easing, so the body ends framed by its own sphere
@@ -404,7 +618,7 @@ class Session {
     const int focus = surface_body();
     const double tv = std::tan(0.5 * fov_deg * M_PI / 180);
     for (size_t i = 0; i < cat.size() && i < ctx_tex.size(); ++i) {
-      if (int(i) == focus || cat[i].emissive || !surface::texture_file(cat[i].name) || orient::find(cat[i].name) < 0 || ctx_tex[i].texel_angle > 0 || ctx_tex[i].failed) continue;
+      if (int(i) == focus || !surface::texture_file(cat[i].name) || orient::find(cat[i].name) < 0 || ctx_tex[i].texel_angle > 0 || ctx_tex[i].failed) continue;
       const double d = norm(bodies::position(int(i), epoch) - cp);
       const double px = std::tan(std::asin(std::min(1.0, cat[i].radius / std::max(d, cat[i].radius)))) / tv * 0.5 * height;
       if (px >= min_px) w.push_back({px, int(i)});
@@ -422,7 +636,8 @@ class Session {
   void cancel_glide() { glide_.stop(); }  // focus lost or a hitch: whatever motion was being carried is not to be trusted
   void drag_pixels(double dx, double dy, int width, int height) {
     if (!dragging_ || mode != Mode::Orbit || (dx == 0 && dy == 0)) return;
-    const double w = system_w(), s = orbitcam::drag_scale(cam.distance / current().radius, fov_deg * M_PI / 180, height, width, w);
+    const double w = (focus_sat >= 0 || focus_probe >= 0) ? 1.0 : system_w();
+    const double s = orbitcam::drag_scale(cam.distance / current().radius, fov_deg * M_PI / 180, height, width, w);
     const double sign = invert_mouse ? -1.0 : 1.0;
     const double lon0 = cam.lon, lat0 = cam.lat;
     orbitcam::drag(cam, sign * dx * s * orbitcam::lon_gain(cam.lat, w), sign * dy * s);
@@ -440,7 +655,7 @@ class Session {
     if (mode != Mode::Orbit || notches == 0) return;
     cancel_transition();
     const double g = zoom_goal_ > 0 ? zoom_goal_ : cam.distance;
-    zoom_goal_ = std::clamp(g * std::exp(-0.1 * notches), min_distance(), orbitcam::kMaxDistance);
+    zoom_goal_ = std::clamp(g * std::exp(-0.1 * notches), min_distance(), max_distance());
   }
   // F: look at the focus again
   void recentre() { cam.yaw = 0; cam.pitch = 0; }
@@ -527,6 +742,8 @@ class Session {
   // The hop proper: the camera turns about the origin body (along a great circle, by the smallest angle) to a direction from which the straight track
   // leaves the body behind it (Align), then the trip.
   bool begin_align_(int dest) {
+    focus_probe = -1;
+    focus_sat = -1;
     trip_from = body; trip_to = dest;
     via_pending = via_leg2 = false;
     const double R = current().radius;
@@ -596,9 +813,9 @@ class Session {
           whatif_notice = "Some bodies are further than the simulation remembers (" + std::to_string(int(kWhatifHistoryS / 3600)) + " hours of light), so they are drawn where they were then.";
         }
       }
-      if (mode == Mode::Orbit && !paused && experiment) {  // the ephemeris ends in 2040: stop there, with a notice, never restart
+      if (mode == Mode::Orbit && !paused && experiment) {  // at the end of the ephemeris: stop there, with a notice, never restart
         const eph::Ephemeris* x = bodies::ephemeris();
-        if (x && time::diff(x->end(), epoch) <= 0) { paused = true; whatif_notice = "Reached the end of the ephemeris (2040): the simulation stops here."; }
+        if (x && time::diff(x->end(), epoch) <= 0) { paused = true; whatif_notice = "Reached the end of the ephemeris (" + std::to_string(time::to_calendar(x->end()).year) + "): the simulation stops here."; }
       }
     }
   }
@@ -619,6 +836,7 @@ class Session {
       else glide_.step(cam, dt_real);
       if (dragging_) { /* the orbit waits for the hand */ }
       else if (orbit_hold_ > 0) orbit_hold_ -= dt_real;
+      else if (focus_sat >= 0) { /* chase along the satellite's orbital route; no auto-spin around it */ }
       else if (kepler_orbit) {
         if (system_w() == 0.0 && dt_sim != 0.0) {
           orbitcam::advance_orbit_kepler(cam, frame(), current().gm, dt_sim);
@@ -646,7 +864,12 @@ class Session {
     }
   }
 
-  Vec3 body_position() const { return bodies::position(body, epoch); }
+  Vec3 body_position() const {
+    kepler::State st;
+    if (sat_focus_state(st)) return st.r;
+    if (probe_focus_state(st)) return st.r;
+    return bodies::position(body, epoch);
+  }
   Vec3 to_sun() const { return bodies::position(0, epoch) - body_position(); }  // the Sun is body 0
   double sun_distance() const { return norm(to_sun()); }
   Vec3 sun_direction() const { return current().parent < 0 ? Vec3{1, 0, 0} : normalize(to_sun()); }
@@ -761,7 +984,8 @@ class Session {
       put(bp.dir, c, dist);
       bp.phys[0] = float(b.radius);
       bp.phys[1] = float(b.albedo);
-      const double sun_emit = (auto_exposure && int(i) == focus) ? 0.8 * std::pow(2.0, exposure_stops) : kSunRadiance;
+      const bool expose_sun = auto_exposure && (int(i) == focus || (focus_probe >= 0 && probes::catalogue()[size_t(focus_probe)].key == "parker"));
+      const double sun_emit = expose_sun ? 0.8 * std::pow(2.0, exposure_stops) : kSunRadiance;
       bp.phys[2] = b.emissive ? float(sun_emit) : 0.0f;
       bp.phys[3] = float(kSunTemperature);
       put(bp.sun, sdir, irr);
@@ -806,8 +1030,9 @@ class Session {
           p.surf[0] = float(surf_texel_angle);
           p.surf[1] = float(focus);
           p.surf[2] = float(surf_luma);
+          p.surf[3] = float((surf_tiled ? 1 : 0) | (night_tiled ? 2 : 0));
         }
-      } else if (!b.emissive && i < ctx_tex.size() && ctx_tex[i].texel_angle > 0) {
+      } else if (i < ctx_tex.size() && ctx_tex[i].texel_angle > 0) {
         const int oi = orient::find(b.name);
         if (oi >= 0) {
           const orient::Mat3 b2i = orient::body_to_icrf(oi, tb);
@@ -823,6 +1048,7 @@ class Session {
     p.gain[0] = float(object_gain());  // the tone-map exposure stays 1: only the objects are metered, never the sky
     p.gain[1] = float(earth_night_gain);
     p.gain[2] = float(earth_cloud_strength);
+    p.gain[3] = float(bodies::find("earth"));
     return s;
   }
 
@@ -867,7 +1093,7 @@ class Session {
     return m;
   }
   void ease_to_(double target, bool instant) {
-    target = std::clamp(target, min_distance(), orbitcam::kMaxDistance);
+    target = std::clamp(target, min_distance(), max_distance());
     if (instant) { cam.distance = target; cam.log_off = 0; cam.q_off = quat::Q{}; tr_active_ = false; return; }
     tr_from_ = cam.distance; tr_to_ = target; tr_t_ = 0;
     tr_active_ = std::abs(std::log(tr_to_ / tr_from_)) > 1e-12;

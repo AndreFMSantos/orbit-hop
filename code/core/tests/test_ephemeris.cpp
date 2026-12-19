@@ -27,8 +27,8 @@ eph::Ephemeris& ephemeris() {
   return e;
 }
 
-json::Value fixtures() {
-  std::ifstream f(OHOP_FIXTURE_DIR "/horizons_states.json");
+json::Value fixtures(const char* file = "horizons_states.json") {
+  std::ifstream f(std::string(OHOP_FIXTURE_DIR "/") + file);
   REQUIRE_MESSAGE(bool(f), "missing fixtures (uv run tools/bake_ephemeris.py fixtures)");
   std::stringstream ss;
   ss << f.rdbuf();
@@ -50,7 +50,7 @@ struct Bind {
 };
 }  // namespace
 
-TEST_CASE("file: every catalogue body is present; moons are centred on their planet, planets and the Sun on the barycentre; 2020-2040 covered") {
+TEST_CASE("file: every catalogue body is present; moons are centred on their planet, planets and the Sun on the barycentre; 1977-2040 covered") {
   const auto& e = ephemeris();
   CHECK(e.size() == 18);
   for (const auto& b : bodies::catalogue()) {
@@ -64,13 +64,13 @@ TEST_CASE("file: every catalogue body is present; moons are centred on their pla
       CHECK(c == -1);
     }
   }
-  CHECK(time::to_calendar(e.begin()).year == 2020);
+  CHECK(time::to_calendar(e.begin()).year == 1977);
   CHECK(time::to_calendar(e.end()).year >= 2040);
 }
 
-TEST_CASE("Horizons fixtures at off-node times: position and velocity errors within the plan limits") {
+namespace {
+void check_states(const json::Value& fx) {
   const auto& e = ephemeris();
-  const json::Value fx = fixtures();
   const json::Value* bs = fx.get("bodies");
   REQUIRE(bs);
   size_t n = 0;
@@ -97,12 +97,23 @@ TEST_CASE("Horizons fixtures at off-node times: position and velocity errors wit
   }
   CHECK(n == 180);
 }
+}  // namespace
+
+TEST_CASE("Horizons fixtures at off-node times: position and velocity errors within the plan limits") { check_states(fixtures()); }
+
+TEST_CASE("Horizons fixtures 1977-2019: the same limits over the added years") { check_states(fixtures("horizons_history.json")); }
 
 TEST_CASE("never extrapolates: outside the baked span the evaluator refuses and bodies fall back to mean elements") {
   auto& e = ephemeris();
   kepler::State s;
   CHECK_FALSE(e.state_rel(e.index("earth"), time::advance(e.begin(), -1.0), s));
-  CHECK_FALSE(e.state_rel(e.index("earth"), time::advance(e.end(), 1.0), s));
+  CHECK_FALSE(e.covers(time::advance(e.end(), 1.0)));  // the shared range ends with the series that ends first
+  for (size_t i = 0; i < e.size(); ++i) {              // and each series refuses past its own end
+    const auto& x = e.series(i);
+    const time::Epoch last{x.t0 + int64_t(double(x.nseg) * x.seg_s), 0.0};
+    CHECK(time::diff(last, e.end()) >= 0);
+    CHECK_FALSE(e.state_rel(int(i), time::advance(last, 1.0), s));
+  }
   CHECK(e.state_rel(e.index("earth"), time::advance(e.begin(), 1.0), s));
   Bind bind(&e);
   const int earth = bodies::find("earth");

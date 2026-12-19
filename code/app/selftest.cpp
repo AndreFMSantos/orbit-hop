@@ -31,6 +31,7 @@
 #include "start.hpp"
 #include "surface_loader.hpp"
 #include "ui.hpp"
+#include "ohop/events.hpp"
 #include "body_facts.hpp"
 #include "view.hpp"
 
@@ -141,8 +142,15 @@ void test_parity(gfx::Offscreen& off) {
   report(bad == 0 && hits > 1000 && bright > 500, "CPU/GPU parity (lit)", "%d pixels, %d on the sphere (%d with value > 0.1), %d near the limb skipped, worst |diff| %.2e, %d bad", checked, hits, bright, skipped, worst, bad);
 }
 
-// Tone-map pass against the sRGB formula.
+// Tone-map pass against highlight roll-off + sRGB formula.
 void test_tonemap(gfx::Offscreen& off) {
+  auto rolloff = [](double x) {
+    constexpr double k = 0.65, span = 1.0 - k;
+    if (x <= 0.0) return 0.0;
+    if (x < k) return x;
+    const double t = x - k;
+    return k + (span * t) / (span + t);
+  };
   const int W = 640, H = 360;
   ViewSettings v;
   v.dist = 3;
@@ -151,7 +159,7 @@ void test_tonemap(gfx::Offscreen& off) {
     int worst = 0;
     for (size_t i = 0; i < size_t(W) * H; i += 7) {
       for (int c = 0; c < 3; ++c) {
-        const int want = int(std::lround(255.0 * srgb(double(s.hdr[4 * i + c]) * exposure)));
+        const int want = int(std::lround(255.0 * srgb(rolloff(double(s.hdr[4 * i + c]) * exposure))));
         worst = std::max(worst, std::abs(want - int(s.ldr[4 * i + c])));
       }
     }
@@ -2031,7 +2039,8 @@ void test_view_markers() {
   ok = ok && (!le || (!le->marker && !le->show_text));
   // the same in the planet view: no own label, no marker
   Session p = view_session("earth", a, View::Planet);
-  const OverlayLabel* lp = label_of(build_overlay(p, W, H, OverlayOptions{}), earth);
+  const Overlay op = build_overlay(p, W, H, OverlayOptions{});  // kept alive: label_of returns a pointer into it
+  const OverlayLabel* lp = label_of(op, earth);
   ok = ok && (!lp || (!lp->marker && !lp->show_text));
   // hidden behind the focus body: no marker (and nothing to pick)
   Session h = view_session("earth", a, View::Moons);
@@ -3227,7 +3236,7 @@ void test_whatif_sets_and_long_run() {
     s.set_epoch(time::from_calendar(2037, 11, 1, 0, 0, 0));
     s.set_aspect(a);
     check(s.whatif_begin(bodies::find("mars"), 100.0, a).empty(), "long run begins");  // a mass that keeps the system together for 2 years (Jupiter x100 throws planets out past 400 au)
-    s.set_distance_radii(orbitcam::kMaxDistance / s.current().radius);  // 150 au: the farthest sight, 20 h of light to Neptune's far side
+    s.set_distance_radii(s.max_distance() / s.current().radius);  // 150 au in a what-if: the farthest sight, 20 h of light to Neptune's far side
     s.tick(1.0 / 60);
     check(s.rate == Session::kRateSteps[5], "1 month/s");
     size_t biggest = 0;
@@ -3245,12 +3254,13 @@ void test_whatif_sets_and_long_run() {
       clamped = clamped || s.whatif_notice.find("remembers") != std::string::npos;
       ended = s.paused;
     }
-    const size_t cap = size_t(Session::kWhatifHistoryS / 60.0) + 2;
+    // one state per minute, plus the short last step of every frame inside the window (at 1 month/s a frame is 12 h, so at most 3 in 30 h)
+    const size_t cap = size_t(Session::kWhatifHistoryS / 60.0) + 2 + 3;
     check(finite, "all positions finite");
     check(ended && s.whatif_notice.find("end of the ephemeris") != std::string::npos, "stops at the end of the ephemeris with its notice: '" + s.whatif_notice + "'");
     check(biggest <= cap, "history bounded: " + std::to_string(biggest) + " > " + std::to_string(cap));
     check(!clamped, "the 30 h history covers the farthest sight (no clamp notice during the run)");
-    check(s.cam.distance > 0.99 * orbitcam::kMaxDistance, "the camera stayed at the distance limit");
+    check(s.cam.distance > 0.99 * s.max_distance(), "the camera stayed at the distance limit");
     std::printf("  info what if long run: %d frames at 1 month/s to the end of the ephemeris, history at most %zu states (cap %zu), camera at 150 au\n", frames, biggest, cap);
   }
   // a body asked for further back than the run holds is reported, not drawn silently wrong
@@ -3268,6 +3278,156 @@ void test_whatif_sets_and_long_run() {
   }
   std::printf("  info what if sentences: %s\n", shown.c_str());
   report(ok, "what if sets and long run", "Titan, Triton, Charon, the Moon and Io x100: the sentence names the moon that moved and its planet; 1 month/s to 2040 with the camera at 150 au: bounded history, finite, ends with its notice; an overrun is reported");
+}
+
+// v2 probes: which ones exist at a date, markers on the end of their paths, nothing without the file or in a what-if run
+void test_probe_overlay() {
+  bool ok = true;
+  auto check = [&](bool c, const std::string& what) { if (!c) std::printf("  debug probes: %s\n", what.c_str()); ok = ok && c; };
+  const int W = 1280, H = 720;
+  const double a = double(W) / H;
+  const int sun = bodies::find("sun");
+  auto far_session = [&](const time::Epoch& e) {
+    Session s;
+    s.set_aspect(a);
+    s.set_epoch(e);
+    s.select(sun);
+    s.set_distance_radii(orbitcam::kMaxDistance / s.current().radius);
+    s.set_direction(bodies::ecliptic_to_icrf({0, 0, 1}));
+    s.cam.log_off = 0; s.cam.q_off = quat::Q{};
+    s.fov_deg = 130;
+    return s;
+  };
+  const struct { time::Epoch when; std::vector<int> want; } cases[] = {
+      {time::from_calendar(1990, 1, 1, 0, 0, 0), {0, 1}},
+      {time::from_calendar(2026, 12, 7, 0, 0, 0), {0, 1, 2, 3, 4}},
+      {time::from_calendar(2035, 1, 1, 0, 0, 0), {0, 1, 2}}};
+  double worst_gap = 0;
+  for (const auto& c : cases) {
+    const Session s = far_session(c.when);
+    const Overlay ov = build_overlay(s, W, H, OverlayOptions{});
+    std::vector<int> got;
+    for (const OverlayProbe& p : ov.probes) got.push_back(p.probe);
+    check(got == c.want, "year " + std::to_string(time::to_calendar(c.when).year) + ": " + std::to_string(got.size()) + " markers, wanted " + std::to_string(c.want.size()));
+    for (const OverlayProbe& p : ov.probes) {
+      double gap = 1e9;  // the marker against the nearest end of a piece of its own path
+      for (const OverlayLine& l : ov.paths)
+        if (l.probe == p.probe)
+          for (const OverlayPoint& q : l.pts)
+            if (q.ok) gap = std::min(gap, double(std::hypot(q.x - p.x, q.y - p.y)));
+      worst_gap = std::max(worst_gap, gap);
+      if (gap > 1.0) std::printf("  debug probes: %d in %d: gap %.1f, %zu pieces\n", p.probe, time::to_calendar(c.when).year, gap, ov.paths.size());
+      check(p.text.find(" au") != std::string::npos, "label without a distance: " + p.text);
+      check(ov.pick_probe(p.x, p.y, 12) >= 0, "a marker cannot be picked");
+    }
+  }
+  check(worst_gap <= 1.0, "marker " + std::to_string(worst_gap) + " px from its path");
+  Session off = far_session(cases[1].when);
+  off.show_probes = false;
+  check(build_overlay(off, W, H, OverlayOptions{}).probes.empty(), "the switch does not hide them");
+  Session w = far_session(cases[1].when);
+  check(w.whatif_begin(bodies::find("mars"), 100.0, a).empty(), "what if begins");
+  check(build_overlay(w, W, H, OverlayOptions{}).probes.empty(), "probes drawn in a what-if run");
+  Session far = far_session(cases[1].when);
+  check(far.cam.distance > 700 * bodies::kAu, "the camera does not reach 800 au");
+  check(far.whatif_begin(bodies::find("mars"), 100.0, a).empty(), "what if from far out");
+  for (int i = 0; i < 200; ++i) far.tick(1.0 / 60);
+  check(far.cam.distance <= 150.0 * bodies::kAu * 1.000001, "what if left the camera at " + std::to_string(far.cam.distance / bodies::kAu) + " au");
+  check(far.whatif_notice.find("remembers") == std::string::npos, "history overrun from far out");
+  const probes::Probes* keep = probes::active();
+  probes::set_active(nullptr);
+  check(build_overlay(far_session(cases[1].when), W, H, OverlayOptions{}).probes.empty(), "markers without the probe file");
+  probes::set_active(keep);
+  report(ok, "probe markers and paths", "1990: the Voyagers; 2026: all five; 2035: no Parker or JWST; marker within %.3f px of its path; none when hidden, in a what-if or without the file", worst_gap);
+}
+
+void test_probe_card() {
+  bool ok = true;
+  auto check = [&](bool c, const std::string& what) { if (!c) std::printf("  debug probe card: %s\n", what.c_str()); ok = ok && c; };
+  UiHeadless ui;
+  for (const auto& size : {std::pair<float, float>{1280, 720}, std::pair<float, float>{2560, 1440}}) {
+    UiState st;
+    Session s;
+    s.set_aspect(size.first / size.second);
+    s.probe_card = 1;
+    for (const int year : {2026, 1977}) {
+      s.set_epoch(time::from_calendar(year, 1, 2, 0, 0, 0));  // Voyager 2 is not launched yet in January 1977
+      for (int i = 0; i < 3; ++i) ui.frame(st, s, size.first, size.second, 1.0f, -1, -1);
+      bool title = false;
+      for (const UiRect& r : st.items) title = title || r.name == "probe_title";
+      check(title, "no card");
+      for (const UiControl& c : st.controls) check(c.tip, "control without a tooltip: " + c.name);
+      const auto bad = ui_check_layout(st, size.first, size.second);
+      check(bad.empty(), bad);
+    }
+    s.select(bodies::find("mars"));
+    check(s.probe_card == -1, "choosing a body does not close the card");
+  }
+  report(ok, "probe card", "opens at 720p and 1440p, with and without data for the date, every control has a tooltip, closes when a body is chosen");
+}
+
+void test_probe_jumps() {
+  bool ok = true;
+  auto check = [&](bool c, const std::string& what) { if (!c) std::printf("  debug probe jumps: %s\n", what.c_str()); ok = ok && c; };
+  const int W = 1280, H = 720;
+  const double a = double(W) / H;
+  for (const events::Event& e : events::all()) {
+    Session s;
+    s.set_aspect(a);
+    s.jump_to(e);
+    for (int i = 0; i < 90; ++i) s.tick(1.0 / 60);
+    check(time::diff(s.epoch, e.when()) == 0.0 && s.paused, std::string(e.title) + ": date or pause");
+    check(s.body == bodies::find(e.body), std::string(e.title) + ": focus");
+    const Overlay ov = build_overlay(s, W, H, OverlayOptions{});
+    bool marker = false, path = false;
+    for (const OverlayProbe& p : ov.probes) marker = marker || (p.probe == e.probe && p.y > 0.13f * H && p.y < 0.87f * H && p.x > 0.05f * W && p.x < 0.95f * W);  // clear of the UI bars
+    for (const OverlayLine& l : ov.paths) path = path || l.probe == e.probe;
+    check(marker, std::string(e.title) + ": no marker clear of the bars");
+    check(path, std::string(e.title) + ": no path on screen");
+  }
+  for (const auto& when : {time::from_calendar(2026, 12, 7, 0, 0, 0), time::from_calendar(2039, 12, 31, 0, 0, 0)}) {
+    Session s;
+    s.set_aspect(a);
+    s.set_epoch(when);
+    s.frame_probes(a);
+    for (int i = 0; i < 90; ++i) s.tick(1.0 / 60);
+    const Overlay ov = build_overlay(s, W, H, OverlayOptions{});
+    check(s.body == 0, "the Sun is not in focus");
+    check(ov.probes.size() == (time::to_calendar(when).year == 2026 ? 5u : 3u), "framing shows " + std::to_string(ov.probes.size()) + " probes");
+  }
+  report(ok, "flyby jumps and probe view", "8 events: date, planet, paused, marker and path on screen; the probe view holds every probe in 2026 and at the end of 2039");
+}
+
+// what the user is told when a probe or a flyby is not there, and the fade of the paths
+void test_probe_availability() {
+  bool ok = true;
+  auto check = [&](bool c, const std::string& what) { if (!c) std::printf("  debug probe availability: %s\n", what.c_str()); ok = ok && c; };
+  const time::Epoch y2035 = time::from_calendar(2035, 1, 1, 0, 0, 0), y1990 = time::from_calendar(1990, 1, 1, 0, 0, 0);
+  check(probe_unavailable(0, y2035).empty(), "Voyager 1 exists in 2035");
+  check(probe_unavailable(3, y2035).find("ends 2030-01-01") != std::string::npos, "Parker in 2035: " + probe_unavailable(3, y2035));
+  check(probe_unavailable(2, y1990).find("starts 2006-01-19") != std::string::npos, "New Horizons in 1990: " + probe_unavailable(2, y1990));
+  const events::Event& neptune = events::all()[5];
+  check(event_unavailable(neptune).empty(), "the Neptune flyby is available");
+  const probes::Probes* keep = probes::active();
+  probes::set_active(nullptr);  // a clone updated without fetching the new data
+  check(!probe_unavailable(0, y1990).empty() && !event_unavailable(neptune).empty(), "no reason given without probe data");
+  Session s;
+  const time::Epoch before = s.epoch;
+  const int body = s.body;
+  check(!s.jump_to(neptune).empty(), "the jump claims to work without data");
+  check(time::diff(s.epoch, before) == 0.0 && s.body == body, "a refused jump moved the date or the focus");
+  probes::set_active(keep);
+  check(s.jump_to(neptune).empty(), "the jump works with data");
+  // the path fades with AGE: the four bands span equal times, whatever the sampling density
+  const ProbePath& path = probe_path(*keep, 1);
+  const double now = time::from_calendar(2026, 12, 7, 0, 0, 0).seconds();
+  const size_t n = size_t(std::upper_bound(path.t.begin(), path.t.end(), now) - path.t.begin());
+  const auto cuts = probe_band_cuts(path, n);
+  for (int b = 1; b < 4; ++b) {
+    const double want = path.t.front() + (now - path.t.front()) * b / 4;
+    check(std::abs(path.t[cuts[size_t(b)]] - want) < 40 * 86400.0, "band " + std::to_string(b) + " starts " + std::to_string((path.t[cuts[size_t(b)]] - want) / 86400.0) + " days off");
+  }
+  report(ok, "probe availability", "reasons for probes outside their dates and for a missing file; a refused jump changes nothing; path bands span equal times");
 }
 
 void test_whatif_jumps() {
@@ -3551,7 +3711,11 @@ int run_selftest(const std::string& shader_dir) {
     test_exposure_gpu(off);
     test_exposure_session();
     test_city_lights_visible(off);
-    test_views_session();
+    test_probe_overlay();
+  test_probe_card();
+  test_probe_jumps();
+  test_probe_availability();
+  test_views_session();
     test_ui_logic();
     test_ui_layout();
     test_ui_fixes();

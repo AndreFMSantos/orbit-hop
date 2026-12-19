@@ -85,6 +85,7 @@ class Renderer {
 
   // extra surface textures of the focus body (0 = clouds, 1 = night lights); nullptr removes them
   void set_extra(int which, const sky::Skymap* map);
+  void set_extra_srgb(int which, const surface::SrgbMap* map);
 
   // Re-reads the .spv files and rebuilds both pipelines (GPU idle). On any failure the old pipelines stay and false is returned.
   bool reload_shaders();
@@ -95,9 +96,17 @@ class Renderer {
 
   // surface (albedo) texture of the body (replaces the previous one; GPU idle); nullptr removes it. Equirectangular, east to the right.
   void set_surface(const sky::Skymap* map);
-  double surface_texel_angle() const { return surf_.texel_angle; }
+  void set_surface_srgb(const surface::SrgbMap* map);
+  void set_surface_tiles(const surface::LoadedSrgbTiles* tiles);
+  void set_night_tiles(const surface::LoadedSrgbTiles* tiles);
+  bool has_surface_tiles() const { return surf_tiles_.view != VK_NULL_HANDLE; }
+  bool has_night_tiles() const { return night_tiles_.view != VK_NULL_HANDLE; }
+  double tiles_texel_angle() const { return surf_tiles_texel_angle_; }
+  double surface_texel_angle() const { return surf_tiles_texel_angle_ > 0 ? surf_tiles_texel_angle_ : surf_.texel_angle; }
+  uint32_t max_texture_dim() const { return c_.props.limits.maxImageDimension2D; }
   // Map of a body that is not the one in focus (layer = its catalogue index; GPU idle). It must be kBodyTexWidth x kBodyTexHeight; false otherwise.
   bool set_body_texture(int layer, const sky::Skymap& map);
+  bool set_body_texture_srgb(int layer, const surface::SrgbMap& map);
 
   Timings timings(int slot) const;  // after the slot's work has finished
 
@@ -116,9 +125,10 @@ class Renderer {
   std::array<VkDescriptorSet, kSlots> scene_set_{}, tone_set_{};
   std::array<Buffer, kSlots> ubo_{};
   VkQueryPool queries_ = VK_NULL_HANDLE;
-  VkSampler sky_sampler_ = VK_NULL_HANDLE;
+  VkSampler sky_sampler_ = VK_NULL_HANDLE, tile_sampler_ = VK_NULL_HANDLE;
   SkyTexture sky_, surf_, clouds_, night_;
-  SkyArray bodies_;
+  SkyArray bodies_, surf_tiles_, surf_tiles_stub_, night_tiles_;
+  double surf_tiles_texel_angle_ = 0;
   Image dop_;
   VkSampler dop_sampler_ = VK_NULL_HANDLE;
   void bind_view(uint32_t binding, VkImageView v, VkSampler s);

@@ -27,6 +27,7 @@ struct Context {
   VmaAllocator vma = nullptr;
   VkCommandPool pool = VK_NULL_HANDLE;
   VkPhysicalDeviceProperties props{};
+  float max_anisotropy = 1.0f;
   bool validating = false;
 
   explicit Context(const ContextOptions& opt);

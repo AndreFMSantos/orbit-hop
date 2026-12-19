@@ -1,8 +1,10 @@
 #pragma once
-// Surface (albedo) textures: an 8-bit sRGB equirectangular image -> linear half-float RGB, optionally box-downsampled (in linear light) to a
-// maximum width. The result reuses the sky map container, so the GPU path is the same as for the sky.
+// Surface (albedo) textures: an 8-bit sRGB equirectangular image -> linear half-float RGB (for context array) or packed RGBA8 sRGB (for primary
+// body surface, clouds and city lights). Optionally box-downsampled in linear light to a maximum width.
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "skymap.hpp"
 
@@ -38,10 +40,30 @@ struct Loaded {
   double mean_luma = 1;  // mean Rec.709 luminance of the linear texture (the shader rescales so that the mean equals the body's albedo)
 };
 
+struct SrgbMap {
+  int w = 0, h = 0;
+  std::vector<uint8_t> rgba;  // w * h * 4, sRGB RGBA8 (alpha = 255)
+};
+
+struct LoadedSrgb {
+  SrgbMap map;
+  double mean_luma = 1;
+};
+
+struct LoadedSrgbTiles {
+  int cols = 0, rows = 0, tile_w = 0, tile_h = 0, full_w = 0, full_h = 0;
+  double mean_luma = 1;
+  std::vector<SrgbMap> tiles;  // row-major: ty * cols + tx
+};
+
 // JPEG/PNG file. max_width: downsample by integer factors until the width is <= max_width (0 = keep). False + message on failure.
 bool load(const std::string& path, int max_width, Loaded& out, std::string* err = nullptr);
+bool load_srgb(const std::string& path, int max_width, LoadedSrgb& out, std::string* err = nullptr);
+bool load_srgb_tiles(const std::string& path, int cols, int rows, LoadedSrgbTiles& out, std::string* err = nullptr);
+bool load_srgb_tile_files(const std::vector<std::string>& paths, int cols, int rows, LoadedSrgbTiles& out, std::string* err = nullptr);
 
 // the same from 8-bit RGB memory (for tests); w*h*3 bytes
 Loaded from_rgb8(const unsigned char* rgb, int w, int h, int max_width);
+LoadedSrgb srgb_from_rgb8(const unsigned char* rgb, int w, int h, int max_width);
 
 }  // namespace ohop::surface

@@ -48,6 +48,8 @@ layout(binding = 2) uniform sampler2D surface;
 layout(binding = 4) uniform sampler2D clouds;   // cloud cover (grey) of the textured body
 layout(binding = 5) uniform sampler2D night;    // city lights of the textured body
 layout(binding = 6) uniform sampler2DArray bodytex;  // surface maps of the bodies that are not in focus (2048 x 1024, one layer per catalogue index)
+layout(binding = 7) uniform sampler2DArray surface_tiles;  // 4x2 tiled high-res focus surface (when (int(S.surf.w) & 1) != 0)
+layout(binding = 8) uniform sampler2DArray night_tiles;    // 4x2 tiled 43K night lights (when (int(S.surf.w) & 2) != 0)
 layout(binding = 3) uniform sampler2D dop;   // 257 x 65 RGBA16F: log10 channel ratios by (D, T0), last row: log10 T0 from log2(R/B)
 
 layout(location = 0) out vec4 outColor;
@@ -152,7 +154,8 @@ float sun_visibility_all(int i, vec3 P, vec3 sdir, float irr) {
   float vis = 1.0;
   for (int j = 0; j < 6; ++j) {
     const vec4 o = S.bodies[i].occ[j];
-    if (o.w > 0.0) vis = min(vis, sun_visibility(P, sdir, alpha_s, o.xyz, o.w));
+    if (o.w <= 0.0) break;
+    vis = min(vis, sun_visibility(P, sdir, alpha_s, o.xyz, o.w));
   }
   return vis;
 }
@@ -262,6 +265,13 @@ void main() {
         const float footprint = pixel * Dgeo * t / (R * max(dot(nrm, -drest), 0.05));
         const float lod = max(log2(footprint / S.surf.x), 0.0);
         rad *= textureLod(surface, vec2(u, v), lod).rgb / S.surf.z;
+      } else if (emit < 100.0 && S.bodies[i].tex.x > 0.0) {  // metered solar filter for Sun as a context body (e.g. Parker Solar Probe)
+        const vec3 nb = vec3(dot(S.bodies[i].rot[0].xyz, nrm), dot(S.bodies[i].rot[1].xyz, nrm), dot(S.bodies[i].rot[2].xyz, nrm));
+        const float u = 0.5 + atan(nb.y, nb.x) / (2.0 * PI);
+        const float v = 0.5 - asin(clamp(nb.z, -1.0, 1.0)) / PI;
+        const float footprint = pixel * Dgeo * t / (R * max(dot(nrm, -drest), 0.05));
+        const float lod = max(log2(footprint / S.bodies[i].tex.x), 0.0);
+        rad *= textureLod(bodytex, vec3(u, v, S.bodies[i].tex.z), lod).rgb / S.bodies[i].tex.y;
       }
       if (S.extra.w > 0.5) {  // limb darkening of the Sun: L(mu) = L_mean (1 - u (1 - mu)) / (1 - u / 3), u = 0.6 (the disc-averaged radiance is unchanged)
         const float mu = max(dot(nrm, -drest), 0.0);
@@ -269,17 +279,44 @@ void main() {
       }
     } else {
       vec3 albedo = vec3(S.bodies[i].phys.y);
+      float spec_term = 0.0;
       if (S.surf.x > 0.0 && i == int(S.surf.y + 0.5)) {
         const vec3 nb = vec3(dot(S.rot0.xyz, nrm), dot(S.rot1.xyz, nrm), dot(S.rot2.xyz, nrm));
         const float u = 0.5 + atan(nb.y, nb.x) / (2.0 * PI);
         const float v = 0.5 - asin(clamp(nb.z, -1.0, 1.0)) / PI;
         const float footprint = pixel * Dgeo * t / (R * max(dot(nrm, -drest), 0.05));  // surface arc (rad) under one pixel
         const float lod = max(log2(footprint / S.surf.x), 0.0);
-        albedo = S.bodies[i].phys.y * textureLod(surface, vec2(u, v), lod).rgb / S.surf.z;
-        if (S.extra.z > 0.0) albedo = mix(albedo, vec3(0.8), clamp(S.extra.z * textureLod(clouds, vec2(u, v), lod).r, 0.0, 1.0));   // cloud cover raises the albedo
-        if (S.extra.y > 0.0) {                                                                                                     // city lights on the night side
+        const int surf_flags = int(S.surf.w + 0.5);
+        const float tx = clamp(floor(u * 4.0), 0.0, 3.0);
+        const float ty = clamp(floor(v * 2.0), 0.0, 1.0);
+        const float tile_layer = ty * 4.0 + tx;
+        const vec2 tile_uv = vec2(u * 4.0 - tx, v * 2.0 - ty);
+        vec3 tex_rgb;
+        if ((surf_flags & 1) != 0) {
+          tex_rgb = textureLod(surface_tiles, vec3(tile_uv, tile_layer), lod).rgb;
+        } else {
+          tex_rgb = textureLod(surface, vec2(u, v), lod).rgb;
+        }
+        albedo = S.bodies[i].phys.y * tex_rgb / S.surf.z;
+        const float cloud_cov = (S.extra.z > 0.0 || S.extra.y > 0.0) ? clamp(textureLod(clouds, vec2(u, v), lod).r, 0.0, 1.0) : 0.0;
+        if (S.extra.z > 0.0) albedo = mix(albedo, vec3(0.8), clamp(S.extra.z * cloud_cov, 0.0, 1.0));   // cloud cover raises the albedo
+        if (S.extra.y > 0.0) {                                                                          // city lights on the night side
           const float dark = smoothstep(0.08, -0.08, dot(nrm, S.bodies[i].sun.xyz));
-          night_emit = S.extra.y * dark * textureLod(night, vec2(u, v), lod).rgb * (1.0 - 0.8 * clamp(textureLod(clouds, vec2(u, v), lod).r, 0.0, 1.0));
+          vec3 night_rgb;
+          if ((surf_flags & 2) != 0) {
+            night_rgb = textureLod(night_tiles, vec3(tile_uv, tile_layer), max(lod - 0.85, 0.0)).rgb;
+          } else {
+            night_rgb = textureLod(night, vec2(u, v), lod).rgb;
+          }
+          night_emit = S.extra.y * dark * night_rgb * (1.0 - 0.8 * cloud_cov);
+        }
+        if (i == int(S.gain.w + 0.5) && dot(nrm, S.bodies[i].sun.xyz) > 0.0) {  // ocean solar specular glint
+          const float blue_dom = tex_rgb.b - max(tex_rgb.r, 0.92 * tex_rgb.g);
+          const float water = smoothstep(0.004, 0.025, blue_dom) * (1.0 - smoothstep(0.12, 0.25, tex_rgb.r));
+          if (water > 0.0) {
+            const vec3 H = normalize(S.bodies[i].sun.xyz - drest);
+            spec_term = pow(max(dot(nrm, H), 0.0), 48.0) * 0.35 * water * (1.0 - cloud_cov);
+          }
         }
       } else if (S.bodies[i].tex.x > 0.0) {   // a textured body that is not in focus: its own layer and its own orientation
         const vec3 nb = vec3(dot(S.bodies[i].rot[0].xyz, nrm), dot(S.bodies[i].rot[1].xyz, nrm), dot(S.bodies[i].rot[2].xyz, nrm));
@@ -289,10 +326,11 @@ void main() {
         const float lod = max(log2(footprint / S.bodies[i].tex.x), 0.0);
         albedo = S.bodies[i].phys.y * textureLod(bodytex, vec3(u, v, S.bodies[i].tex.z), lod).rgb / S.bodies[i].tex.y;
         if (S.bodies[i].tex.w > 0.5) {
-          if (S.gain.z > 0.0) albedo = mix(albedo, vec3(0.8), clamp(S.gain.z * textureLod(clouds, vec2(u, v), lod).r, 0.0, 1.0));
+          const float cloud_cov = (S.gain.z > 0.0 || S.gain.y > 0.0) ? clamp(textureLod(clouds, vec2(u, v), lod).r, 0.0, 1.0) : 0.0;
+          if (S.gain.z > 0.0) albedo = mix(albedo, vec3(0.8), clamp(S.gain.z * cloud_cov, 0.0, 1.0));
           if (S.gain.y > 0.0) {
             const float dark = smoothstep(0.08, -0.08, dot(nrm, S.bodies[i].sun.xyz));
-            night_emit = S.gain.y * dark * textureLod(night, vec2(u, v), lod).rgb * (1.0 - 0.8 * clamp(textureLod(clouds, vec2(u, v), lod).r, 0.0, 1.0));
+            night_emit = S.gain.y * dark * textureLod(night, vec2(u, v), lod).rgb * (1.0 - 0.8 * cloud_cov);
           }
         }
       }
@@ -308,7 +346,7 @@ void main() {
         const float rr = length(nrm + u * sd) * R * 1e-3;  // km
         if (rr >= S.rings[k].misc.z && rr <= S.rings[k].misc.w) vis *= exp(-ring_tau(int(S.rings[k].misc.x + 0.5), rr) / abs(den));
       }
-      rad = S.gain.x * albedo * S.bodies[i].sun.w * max(dot(nrm, S.bodies[i].sun.xyz), 0.0) * vis + night_emit;  // night lights are not metered
+      rad = S.gain.x * (albedo * max(dot(nrm, S.bodies[i].sun.xyz), 0.0) + spec_term) * S.bodies[i].sun.w * vis + night_emit;  // night lights are not metered
     }
     col = shift(rad, D, T0);
   }
