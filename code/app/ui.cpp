@@ -109,7 +109,7 @@ int ui_default_destination(const Session& s) {
 
 void ui_set_destination(UiState& st, const Session& s, int dest) {
   const int n = int(bodies::catalogue().size());
-  st.dest = (dest >= 0 && dest < n && dest != s.body) ? dest : ui_default_destination(s);
+  st.dest = (dest >= 0 && dest < n && dest != s.body && s.shown(dest)) ? dest : ui_default_destination(s);
 }
 
 void ui_update(UiState& st, const Session& s, double dt) {
@@ -122,7 +122,7 @@ void ui_update(UiState& st, const Session& s, double dt) {
   }
   if (st.explain_open) st.explain_age += dt;  // only a statistic: the card stays until the user closes it (it used to vanish after 30 s and the age made "?" close it again at once)
   if (s.mode == Mode::Orbit && !s.hop_pending()) { st.explain_open = false; st.explain_asked = false; }
-  if (st.dest < 0 || st.dest == s.body) ui_set_destination(st, s, st.dest);
+  if (st.dest < 0 || st.dest == s.body || !s.shown(st.dest)) ui_set_destination(st, s, st.dest);
   st.est_age += dt;
   if (st.notice != st.notice_prev) { st.notice_prev = st.notice; st.notice_age = 0; }
   else if (!st.notice.empty() && (st.notice_age += dt) > 4.0) { st.notice.clear(); st.notice_prev.clear(); }
@@ -168,8 +168,9 @@ bool ui_keys(UiState& st, Session& s, const UiKeys& k, bool text_input, double a
   for (int i = 0; i < 3; ++i)
     if (e[6 + i]) st.notice = s.go_to(i == 0 ? views::View::Planet : i == 1 ? views::View::Moons : views::View::System, aspect);
   const int n = int(bodies::catalogue().size());
-  if (e[9]) s.select((s.body + n - 1) % n);
-  if (e[10]) s.select((s.body + 1) % n);
+  auto step = [&](int dir) { int i = s.body; do i = (i + dir + n) % n; while (i != s.body && !s.shown(i)); return i; };  // past the moons not shown now
+  if (e[9]) s.select(step(-1));
+  if (e[10]) s.select(step(+1));
   return quit;
 }
 
@@ -395,10 +396,10 @@ int body_popup(const char* id, int current, int exclude, ImVec2 pos, ImVec2 pivo
     for (int i = 1; i < int(cat.size()); ++i) if (cat[size_t(i)].parent == 0) item(i);
     for (int p = 1; p < int(cat.size()); ++p) {
       bool any = false;
-      for (int i = 1; i < int(cat.size()); ++i) any = any || (cat[size_t(i)].parent == p && i != exclude);
+      for (int i = 1; i < int(cat.size()); ++i) any = any || (cat[size_t(i)].parent == p && i != exclude && SS->shown(i));
       if (!any) continue;
       header("Moons of " + display_name(cat[size_t(p)].name));
-      for (int i = 1; i < int(cat.size()); ++i) if (cat[size_t(i)].parent == p) item(i);
+      for (int i = 1; i < int(cat.size()); ++i) if (cat[size_t(i)].parent == p && SS->shown(i)) item(i);
     }
     if (chosen >= 0) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
@@ -1118,6 +1119,16 @@ void advanced_panel(const UiStats& st) {
   if (slider("Object brightness", "##stops", &ex, -12.0f, 12.0f, "%+.1f stops", "Brightens or darkens the planet, rings and atmosphere. The sky and the Sun do not change.")) s.exposure_stops = ex;
   check("Automatic brightness", &s.auto_exposure, "Keeps the body you look at well exposed at any distance from the Sun, like a camera. Aesthetic, not physical.");
   slider("Glow around bright things", "##bloom", &S->bloom, 0.0f, 1.0f, "%.2f", "Adds a soft halo around the brightest parts. Aesthetic.");
+  if (S->hdr_available || S->hdr) {
+    check("HDR10 output", &S->hdr, "Sends the picture to an HDR display as HDR10 (PQ, BT.2020): sunlit surfaces and the Sun keep their brightness instead of being squeezed into white. The display and the desktop must be in HDR mode.");
+    if (S->hdr_active) {
+      slider("Display peak", "##hdrpeak", &S->hdr_peak, 400.0f, 4000.0f, "%.0f nits", "The brightest your display can show. Highlights above three quarters of it are eased into it instead of clipping.", ImGuiSliderFlags_Logarithmic);
+      slider("Reference white", "##hdrpaper", &S->hdr_paper, 80.0f, 400.0f, "%.0f nits", "How bright a white surface lit like the scene's reference is drawn. 203 nits is the broadcast standard (ITU-R BT.2408).", ImGuiSliderFlags_Logarithmic);
+      slider("Interface brightness", "##hdrui", &S->hdr_ui_white, 80.0f, 400.0f, "%.0f nits", "How bright the white of the panels and text is.", ImGuiSliderFlags_Logarithmic);
+    } else if (S->hdr) {
+      ImGui::TextColored(kTextDim, "HDR10 is not available on this display.");
+    }
+  }
   check("Rings", &s.show_rings, "Saturn's, Uranus's and Neptune's rings.");
   check("Atmospheres", &s.atmospheres, "The glowing air at the edge of a planet and its haze.");
   check("Eclipses", &s.eclipses, "Shadows of one body falling on another.");
@@ -1177,6 +1188,19 @@ bool info_overlaps(float x0, float y0, float x1, float y1) {
   return false;
 }
 
+// v3 block 6: fly in to the craft's 3D model (focusing it first)
+void close_up_button(Session& s, int probe, int sat) {
+  ImGui::Dummy({0, M.gap * 0.25f});
+  if (ImGui::Button("Close-up (3D model)")) {
+    if (probe >= 0 && s.focus_probe != probe) s.select_probe(probe);
+    if (sat >= 0 && s.focus_sat != sat) s.select_sat(sat);
+    s.close_up();
+  }
+  rec("craft_close_up");
+  tip("Fly in to a few metres from the spacecraft. The model is schematic: its overall size follows NASA and ESA figures, the details are "
+      "illustrative, and it is turned as the craft is flown (arrays to the Sun, antenna to the Earth, shield to the Sun).", false);
+}
+
 // The card of a clicked probe, where the Info panel sits
 void probe_panel(float x, float y, float ymax) {
   Session& s = *SS;
@@ -1206,6 +1230,7 @@ void probe_panel(float x, float y, float ymax) {
     ImGui::TextColored(kTextDim, "No data for this date.");
   }
   rec("probe_data");
+  if (data->state(p, s.epoch, st) && craft::model(info.key)) close_up_button(s, p, -1);
   if (const ProbeFacts* pf = probe_facts(info.key)) {
     ImGui::Dummy({0, M.gap * 0.25f});
     ImGui::TextColored(kAccent, "Mission");
@@ -1264,10 +1289,19 @@ void sat_panel(float x, float y, float ymax) {
     ImGui::Text("Period %.1f min  -  %s", per_min, in_shadow ? "In Earth's shadow" : "In sunlight");
     ImGui::TextColored(kTextDim, "TLE epoch %04d-%02d-%02d", tle_c.year, tle_c.month, tle_c.day);
     if (approx) ImGui::TextColored(kAccent, "Approximate orbit (far from TLE epoch).");
+    ImGui::Dummy({0, M.gap * 0.25f});
+    const bool riding = s.riding() && s.focus_sat == p;
+    if (ImGui::Button(riding ? "Leave (back to orbit)" : "Ride along (astronaut's view)")) {
+      if (riding) s.stop_ride();
+      else s.start_ride(p);
+    }
+    rec("sat_ride");
+    if (riding) ImGui::TextColored(kTextDim, "Drag to look around; F looks ahead again.");
   } else {
     ImGui::TextColored(kTextDim, "Not launched yet on this date (starts %04d-%02d-%02d).", info.launch_year, info.launch_month, info.launch_day);
   }
   rec("probe_data");
+  if (data->state_geocentric(p, s.epoch, st) && !(s.riding() && s.focus_sat == p)) close_up_button(s, -1, p);
   if (const ProbeFacts* pf = probe_facts(info.key)) {
     ImGui::Dummy({0, M.gap * 0.25f});
     ImGui::TextColored(kAccent, "Mission");

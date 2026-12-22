@@ -39,6 +39,8 @@ static void usage() {
       "  --selftest-window N             open a window and recreate the swapchain N times with random sizes (validation on)\n"
       "  --shot out.png [--w 1280 --h 720 --validate]\n"
       "                                  render one frame without a window\n"
+      "  --bench N                       with --shot: then 60 warm-up and N measured frames, 1/60 s apart (camera orbit and time run), median and p95 of the GPU passes and of\n"
+      "                                  the CPU work per frame (scene parameters, overlay); the PNG is the first frame\n"
       "      scene options (also for the window):\n"
       "        --body NAME               sun mercury venus earth moon mars jupiter saturn uranus neptune pluto (default earth)\n"
       "        --date 'YYYY-MM-DD[ HH:MM[:SS]]'   (TDB scale, no leap seconds)  --dist R (camera distance in body radii, default 3)\n"
@@ -50,6 +52,10 @@ static void usage() {
       "        --event 1..8                 jump to a probe flyby (1 Voyager 1 at Jupiter ... 6 Voyager 2 at Neptune ... 8 New Horizons at Pluto)\n"
       "        --view probes                frame every probe that exists at the date\n"
       "        --view planet|moons|system   frame the camera for a view (3 R / the moons' orbits / Neptune's orbit about the Sun) for the window's aspect\n"
+      "        --ride iss|hubble            ride along with the satellite: the astronaut's view, looking ahead along the track (headless: physical exposure)\n"
+      "        --craft NAME [--craft-dist F] [--craft-view lit|side|backlit]   a close look at a spacecraft model (iss, hubble, voyager1, voyager2,\n"
+      "                                     newhorizons, parker, jwst), F framing radii away (3), from its sunlit side, beside it or with the Sun behind it\n"
+      "        --yaw DEG --pitch DEG        free look away from the default view (+yaw left, +pitch up); with --ride, pitch 0 is the local horizontal\n"
       "        --lat DEG --lon DEG       camera position in the body's frame (latitude from its equator towards its north pole, longitude from the ICRF x axis projected on the equator, east positive)\n"
       "        --inc DEG --node DEG --phase DEG   the same position given as a point on a circle (inclination to the ICRF equator, node, phase along it; legacy)\n"
       "        --orbit-turn SECONDS      seconds per turn of the steady camera orbit (default 240, 0 = stopped)    --kepler   fly a real great-circle orbit instead\n"
@@ -57,10 +63,11 @@ static void usage() {
       "        --route tour.json --video out.mp4   a whole tour (JSON, see routes/)       --split   left half = the same moment without relativity\n"
       "        --video out.mp4 [--fps 30]   with --hop: render the whole hop (2 s of orbit, the hop, 3 s of orbit) through ffmpeg, deterministic stepping, plus out.mp4.csv with the HUD values\n"
       "        --whatif [--mass BODY=FACTOR]   N-body \"what if\" mode from the chosen date (e.g. --mass jupiter=100)\n"
-      "        --no-atmosphere / --no-rings / --no-eclipses   switch those off      --bloom 0..1 (aesthetic glare)      --hdr10 (with --video: 10-bit PQ BT.2020 HEVC)\n"
+      "        --no-atmosphere / --no-rings / --no-eclipses   switch those off      --bloom 0..1 (aesthetic glare)      --hdr10 (with --video: 10-bit PQ BT.2020 HEVC; in the window: HDR10 output when the display offers it, --hdr-peak NITS its peak, default 1000)\n"
       "        --no-aberration / --no-doppler / --no-lighttime   switch one effect off (for comparison)\n"
       "        --over LAT,LON            park the camera above a surface point (body-fixed, east positive) at the chosen date\n"
       "        --no-textures             flat albedo instead of the surface texture\n"
+"        --earth-quality 8k|16k|24k   Earth maps: 8K images, 16K day map, or 24K day + 43K night tiles (default; about 6.5 GB of GPU memory with mipmaps)\n"
       "        --no-ephemeris            mean-element orbits (P2) instead of the baked JPL Horizons ephemeris\n"
       "        --fov DEG (min 0.1)  --stops S (object brightness, 2^S: reflected light, rings, atmospheres; never the Sun or the sky)\n"
       "        --auto-exposure   meter the body in focus (aesthetic); on by default in the window, headless stays physical\n"
@@ -92,12 +99,14 @@ static void draw_overlay(std::vector<uint8_t>& rgb, int w, int h, const Session&
       if (l.pts[i - 1].ok && l.pts[i].ok) draw_line(rgb, w, h, l.pts[i - 1].x, l.pts[i - 1].y, l.pts[i].x, l.pts[i].y, c, float(l.rgba >> 24) / 255.0f);
   }
   for (const OverlayProbe& p : ov.probes) {
+    if (p.resolved) continue;  // its 3D model is in the image
     const uint8_t c[3] = {255, 216, 96};
     const float r = 7;
     draw_line(rgb, w, h, p.x, p.y - r, p.x + r, p.y, c, 0.9f); draw_line(rgb, w, h, p.x + r, p.y, p.x, p.y + r, c, 0.9f);
     draw_line(rgb, w, h, p.x, p.y + r, p.x - r, p.y, c, 0.9f); draw_line(rgb, w, h, p.x - r, p.y, p.x, p.y - r, c, 0.9f);
   }
   for (const OverlayProbe& p : ov.sats) {
+    if (p.resolved) continue;
     const uint8_t c[3] = {112, 224, 255};
     const float r = 7;
     draw_line(rgb, w, h, p.x, p.y - r, p.x + r, p.y, c, 0.9f); draw_line(rgb, w, h, p.x + r, p.y, p.x, p.y + r, c, 0.9f);
@@ -208,7 +217,7 @@ int main(int argc, char** argv) {
   std::string shader_dir = std::getenv("OHOP_SHADERS") ? std::getenv("OHOP_SHADERS") : OHOP_SHADER_DIR;
   std::string shot;
   bool selftest = false, validate = false;
-  int stress = 0;
+  int stress = 0, bench = 0;
   std::string window_shot;
   bool mailbox = false, sky = true, watch = false;
   int w = 1280, h = 720;
@@ -219,10 +228,13 @@ int main(int argc, char** argv) {
   CameraArgs cam_args;
   std::string hop, video, route_file;
   bool whatif = false, split = false, hdr10 = false, over = false;
+  float hdr_peak = 1000;
   double over_lat = 0, over_lon = 0;
   float bloom = 0;
   double at = -1, fps = 30;
-  std::string body_name, date_str, view_name, ui_open;
+  std::string body_name, date_str, view_name, ui_open, ride_name, craft_name, craft_view = "lit";
+  double craft_dist = 0;
+  double look_yaw = std::nan(""), look_pitch = std::nan("");
   int event_no = 0;
   int force_w = 0, force_h = 0;
   bool dist_given = false;
@@ -234,6 +246,14 @@ int main(int argc, char** argv) {
     if (a == "--selftest") selftest = true;
     else if (a == "--shot" && i + 1 < argc) shot = argv[++i];
     else if (a == "--validate") validate = true;
+    else if (a == "--bench" && i + 1 < argc) bench = std::max(1, std::atoi(argv[++i]));
+    else if (a == "--earth-quality" && i + 1 < argc) {  // the Earth's day/night maps: 8k single images, 16k day map, 24k day tiles + 43k night tiles (default)
+      const std::string q = argv[++i];
+      if (q == "8k") ses.earth_quality = Session::EarthQuality::Q8K;
+      else if (q == "16k") ses.earth_quality = Session::EarthQuality::Q16K;
+      else if (q == "24k") ses.earth_quality = Session::EarthQuality::Q24K;
+      else { usage(); return 2; }
+    }
     else if (a == "--mailbox") mailbox = true;
     else if (a == "--nosky") sky = false;
     else if (a == "--watch-shaders") watch = true;
@@ -275,6 +295,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-atmosphere") ses.atmospheres = false;
     else if (a == "--bloom") { num(t); bloom = float(t); }
     else if (a == "--hdr10") hdr10 = true;
+    else if (a == "--hdr-peak") { num(t); hdr_peak = float(t); }
     else if (a == "--body" && i + 1 < argc) body_name = argv[++i];
     else if (a == "--date" && i + 1 < argc) date_str = argv[++i];
     else if (a == "--inc") { num(t); cam_args.inc = t * M_PI / 180; cam_args.legacy = true; }
@@ -283,6 +304,12 @@ int main(int argc, char** argv) {
     else if (a == "--lat") { num(t); cam_args.lat = std::clamp(t, -90.0, 90.0) * M_PI / 180; cam_args.lat_given = true; }
     else if (a == "--lon") { num(t); cam_args.lon = t * M_PI / 180; cam_args.lon_given = true; }
     else if (a == "--view" && i + 1 < argc) view_name = argv[++i];
+    else if (a == "--ride" && i + 1 < argc) ride_name = argv[++i];
+    else if (a == "--craft" && i + 1 < argc) craft_name = argv[++i];
+    else if (a == "--craft-dist") num(craft_dist);
+    else if (a == "--craft-view" && i + 1 < argc) craft_view = argv[++i];
+    else if (a == "--yaw") { num(t); look_yaw = t * M_PI / 180; }
+    else if (a == "--pitch") { num(t); look_pitch = t * M_PI / 180; }
     else if (a == "--event" && i + 1 < argc) event_no = std::atoi(argv[++i]);
     else if (a == "--ui" && i + 1 < argc) ui_open = argv[++i];
     else if (a == "--ui-size" && i + 1 < argc) { if (std::sscanf(argv[++i], "%dx%d", &force_w, &force_h) != 2 || force_w < 200 || force_h < 200) { std::fprintf(stderr, "--ui-size needs WxH\n"); return 2; } }
@@ -325,6 +352,30 @@ int main(int argc, char** argv) {
     const std::string why = ses.go_to(v, double(w) / h, true);
     if (!why.empty()) { std::fprintf(stderr, "--view %s: %s\n", view_name.c_str(), why.c_str()); return 2; }
   }
+  if (!ride_name.empty()) {
+    const int k = satellites::find(ride_name);
+    if (k < 0) { std::fprintf(stderr, "--ride needs iss or hubble\n"); return 2; }
+    ses.start_ride(k);
+    if (!ses.riding()) { std::fprintf(stderr, "--ride %s: the satellite has no orbit at this date\n", ride_name.c_str()); return 2; }
+  }
+  if (!craft_name.empty()) {
+    const int k = satellites::find(craft_name);
+    int pr = -1;
+    for (int j = 0; j < int(probes::catalogue().size()); ++j)
+      if (probes::catalogue()[size_t(j)].key == craft_name) pr = j;
+    if (k < 0 && pr < 0) { std::fprintf(stderr, "--craft needs iss, hubble, voyager1, voyager2, newhorizons, parker or jwst\n"); return 2; }
+    if (craft_view != "lit" && craft_view != "side" && craft_view != "backlit") { std::fprintf(stderr, "--craft-view needs lit, side or backlit\n"); return 2; }
+    if (k >= 0) ses.select_sat(k);
+    else ses.select_probe(pr);
+    ses.close_up(true, craft_view == "side" ? Session::CloseUp::Side : craft_view == "backlit" ? Session::CloseUp::Backlit : Session::CloseUp::Lit);
+    const craft::Model* m = ses.focus_model();
+    if (!m || (ses.focus_sat < 0 && ses.focus_probe < 0)) { std::fprintf(stderr, "--craft %s: no position at this date\n", craft_name.c_str()); return 2; }
+    if (craft_dist > 0) ses.cam.distance = std::clamp(craft_dist * m->view_radius(), ses.min_distance(), ses.max_distance());
+    if (cam_args.lon_given) ses.cam.lon = cam_args.lon;
+    if (cam_args.lat_given) ses.cam.lat = cam_args.lat;
+  }
+  if (!std::isnan(look_yaw)) ses.cam.yaw = look_yaw;
+  if (!std::isnan(look_pitch)) ses.cam.pitch = std::clamp(look_pitch, -1.5, 1.5);
   if (!route_file.empty()) {
     if (video.empty()) { std::fprintf(stderr, "--route needs --video out.mp4\n"); return 2; }
     std::ifstream f(route_file);
@@ -391,7 +442,10 @@ int main(int argc, char** argv) {
     }
   }
   try {
-    if (selftest) return run_selftest(shader_dir) ? 1 : 0;
+    if (selftest) {
+      const int r = run_selftest(shader_dir);
+      return r == kSelftestSkipped ? 77 : r ? 1 : 0;  // 77: ctest's SKIP_RETURN_CODE
+    }
     if (!shot.empty()) {
       gfx::Context ctx({.validate = validate});
       gfx::Offscreen off(ctx, shader_dir);
@@ -410,6 +464,25 @@ int main(int argc, char** argv) {
       for (size_t i = 0; i < size_t(w) * h; ++i) std::memcpy(&rgb[3 * i], &s.ldr[4 * i], 3);
       if (!png::write_file(shot, png::encode_rgb(uint32_t(w), uint32_t(h), rgb))) { std::fprintf(stderr, "cannot write %s\n", shot.c_str()); return 1; }
       std::printf("%s: %dx%d on %s, scene %.3f ms, tone-map %.3f ms\n", shot.c_str(), w, h, ctx.props.deviceName, s.timings.scene_ms, s.timings.tonemap_ms);
+      if (bench > 0 && !legacy) {  // frame costs: the GPU passes from the timestamps, the CPU work timed around the calls the window makes every frame
+        std::vector<double> gs, gt, cs, co;
+        for (int k = 0; k < 60 + bench; ++k) {  // the first 60 frames only warm the GPU clocks up (a cold GPU measured 2-25x slower)
+          ses.tick(1.0 / 60);
+          const auto c0 = std::chrono::steady_clock::now();
+          const Scene sc = ses.scene(w, h);
+          const auto c1 = std::chrono::steady_clock::now();
+          const Overlay ov = build_overlay(ses, w, h, OverlayOptions{});
+          const auto c2 = std::chrono::steady_clock::now();
+          (void)ov;
+          const gfx::Shot f = off.render(sc.params, sc.exposure, w, h);
+          if (k < 60) continue;
+          gs.push_back(f.timings.scene_ms); gt.push_back(f.timings.tonemap_ms);
+          cs.push_back(std::chrono::duration<double, std::milli>(c1 - c0).count()); co.push_back(std::chrono::duration<double, std::milli>(c2 - c1).count());
+        }
+        auto q = [](std::vector<double> x, double f) { std::sort(x.begin(), x.end()); return x[size_t(f * double(x.size() - 1) + 0.5)]; };
+        std::printf("bench %d frames at %dx%d on %s: GPU scene %.3f ms (p95 %.3f), tone-map %.3f ms (p95 %.3f); CPU scene params %.3f ms (p95 %.3f), overlay %.3f ms (p95 %.3f)\n",
+                    bench, w, h, ctx.props.deviceName, q(gs, 0.5), q(gs, 0.95), q(gt, 0.5), q(gt, 0.95), q(cs, 0.5), q(cs, 0.95), q(co, 0.5), q(co, 0.95));
+      }
       return gfx::validation_errors() ? 1 : 0;
     }
     WindowOptions wo;
@@ -426,6 +499,8 @@ int main(int argc, char** argv) {
     wo.stress_resizes = stress;
     wo.shot_path = window_shot;
     wo.mailbox = mailbox;
+    wo.hdr10 = hdr10;
+    wo.hdr_peak = hdr_peak;
     wo.sky = sky;
     wo.textures = textures;
     wo.watch_shaders = watch;

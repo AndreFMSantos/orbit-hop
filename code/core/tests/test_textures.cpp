@@ -6,12 +6,19 @@
 //   Io Pele 255 W, -19; Europa leading side 90 W / trailing side 270 W; Ganymede Galileo Regio 140 W, 25 N and Tros 28 W, 11 N;
 //   Callisto Valhalla 56 W, 15 N and Asgard 140 W, 32 N; Titan Xanadu 100 W, -10 and Belet 255 W, 6 N (dark sand sea);
 //   Pluto Sputnik Planitia 178 E, 20 N and Cthulhu Macula 120 E, -15; Charon Mordor Macula at the north pole.
+// v3 small moons (USGS mosaics, brightness-normalised, so few albedo features): positions from the USGS Gazetteer centre points (east longitude):
+//   Phobos Stickney 311 E = -49, 1 N and Limtoc -54, -11; Mimas Herschel -111.76, -1.38; Enceladus Ali Baba -17.5, 56.8, Damascus Sulcus 74, -80,
+//   Samarkand Sulci 32.5, 30; Tethys Odysseus -128.9, 32.8, Penelope 110.8, -10.8; Dione Padua Chasmata 112.8, 17.7 (bright), Evander -145, -57;
+//   Rhea Inktomi -112.1, -14.1 (bright rayed crater); Iapetus Turgis -28.4, 16.9, Engelier 95.3, -40.5. What each disc looks like in these maps was
+//   checked by eye (2026-12-19, previews and crops with the features drawn on them); the thresholds lie between the correct map and its mutations.
+//   Detailed / Smooth compare the disc's high-frequency content with the whole map's (craters and ridges against smooth plains or blurred fill).
 // Data coverage (the sharp, high-resolution part of a mosaic is the hemisphere the spacecraft saw, centred on the sub-spacecraft longitude that
 // JPL Horizons gives): Pluto 160-175 E (New Horizons, 14 Jul 2015), Charon about 345 E = -15 (same flyby), Triton 8-65 E (Voyager 2, 25 Aug 1989).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <doctest/doctest.h>
 
@@ -27,7 +34,7 @@ constexpr double kDeg = 3.14159265358979323846 / 180.0;
 struct Lum {
   int w = 0, h = 0;
   std::vector<float> l, r, b;  // linear Rec.709 luminance, red and blue
-  double mean = 0, mean_r = 0, mean_b = 0;
+  double mean = 0, mean_r = 0, mean_b = 0, mean_detail = 0;
 };
 
 Lum make_lum(const surface::Loaded& t) {
@@ -42,6 +49,9 @@ Lum make_lum(const surface::Loaded& t) {
     o.mean += o.l[i]; o.mean_r += R; o.mean_b += B;
   }
   o.mean /= double(n); o.mean_r /= double(n); o.mean_b /= double(n);
+  for (int y = 0; y < o.h; ++y)
+    for (int x = 0; x < o.w; ++x) o.mean_detail += std::abs(o.l[size_t(y) * size_t(o.w) + size_t(x)] - o.l[size_t(y) * size_t(o.w) + size_t((x + 1) % o.w)]);
+  o.mean_detail /= double(n);
   return o;
 }
 
@@ -83,9 +93,10 @@ double disc(const Lum& m, const std::vector<float>& field, double lon, double la
 }
 
 struct Check {
-  enum Kind { Bright, Dark, Red, Sharper } kind;
+  enum Kind { Bright, Dark, Red, Sharper, Detailed, Smooth } kind;
   double lon, lat, r;   // the feature (Sharper: the sharp place)
-  double k;             // Bright: >= k x mean; Dark: <= k x mean; Red: R/B >= k x global R/B; Sharper: detail ratio against (lon2, lat2) >= k
+  double k;             // Bright: >= k x mean; Dark: <= k x mean; Red: R/B >= k x global R/B; Sharper: detail ratio against (lon2, lat2) >= k;
+                        // Detailed / Smooth: detail >= / <= k x the map's mean detail
   double lon2 = 0, lat2 = 0;
 };
 
@@ -98,6 +109,8 @@ bool passes(const Lum& m, const Check& c) {
       const double a = disc(m, m.l, c.lon, c.lat, c.r, true), b = disc(m, m.l, c.lon2, c.lat2, c.r, true);
       return a >= c.k * std::max(b, 1e-6);
     }
+    case Check::Detailed: return disc(m, m.l, c.lon, c.lat, c.r, true) >= c.k * m.mean_detail;
+    case Check::Smooth: return disc(m, m.l, c.lon, c.lat, c.r, true) <= c.k * m.mean_detail;
   }
   return false;
 }
@@ -118,15 +131,26 @@ const std::vector<Case>& cases() {
       {"pluto", {{K::Bright, 178, 20, 8, 1.8}, {K::Dark, 120, -15, 8, 0.15}, {K::Sharper, 180, 10, 30, 5.0, 0, 10}}},
       {"charon", {{K::Dark, 0, 85, 5, 0.4}, {K::Sharper, 0, 10, 30, 8.0, 180, 10}}},
       {"triton", {{K::Sharper, 70, 0, 10, 3.0, -80, 0}, {K::Sharper, 10, 20, 20, 10.0, -150, 20}, {K::Sharper, 70, -20, 6, 8.0, 70, 30}}},
+      {"phobos", {{K::Smooth, -49, 1, 20, 1.4}, {K::Bright, -54, -11, 4, 0.9}}},
+      {"mimas", {{K::Dark, -111.76, -1.38, 3, 0.8}, {K::Detailed, -111.76, -1.38, 3, 1.4}}},
+      {"enceladus", {{K::Smooth, 74, -80, 8, 0.65}, {K::Detailed, -17.5, 56.8, 4, 0.6}, {K::Detailed, 32.5, 30, 20, 1.4}}},
+      {"tethys", {{K::Detailed, -128.9, 32.8, 22, 1.45}, {K::Detailed, 110.8, -10.8, 10, 1.6}}},
+      {"dione", {{K::Bright, 112.8, 17.7, 6, 1.04}, {K::Smooth, -145, -57, 18, 1.1}}},
+      {"rhea", {{K::Bright, -112.1, -14.1, 1.5, 1.6}}},
+      {"iapetus", {{K::Dark, -28.4, 16.9, 22, 0.52}, {K::Detailed, 95.3, -40.5, 20, 1.4}}},
   };
   return c;
 }
 
 }  // namespace
 
-TEST_CASE("every body of the catalogue has a surface map file name") {
-  for (const auto& b : bodies::catalogue()) CHECK_MESSAGE(surface::texture_file(b.name) != nullptr, std::string(b.name));
-  CHECK(surface::texture_file("phobos") == nullptr);  // Phobos and Deimos are not in the catalogue and have no map
+// No map, a flat albedo: Uranus' moons (Voyager 2 saw only their southern hemispheres in 1986, and USGS publishes no global mosaic of them) and
+// Deimos (the only global map in the USGS archive is an unattributed basemap, deimoscyl4, whose source and licence are not stated).
+bool no_global_map(std::string_view n) { return n == "miranda" || n == "ariel" || n == "umbriel" || n == "titania" || n == "oberon" || n == "deimos"; }
+
+TEST_CASE("every body of the catalogue has a surface map file name, except Deimos and Uranus' moons") {
+  for (const auto& b : bodies::catalogue()) CHECK_MESSAGE((surface::texture_file(b.name) != nullptr) != no_global_map(b.name), std::string(b.name));
+  CHECK(surface::texture_file("nonexistent") == nullptr);
 }
 
 TEST_CASE("moon and dwarf-planet maps: complete, oriented as the shader reads them, and the checks fail on mirrored, shifted and upside-down copies") {

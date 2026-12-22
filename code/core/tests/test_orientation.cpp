@@ -26,6 +26,47 @@ double polar_ratio(const std::string& n) {
   if (n == "earth") return 6356.7519 / 6378.1366;
   return 1.0;
 }
+// v3 small moons: Horizons reports the planetographic latitude on an oblate spheroid with the moon's LONGEST axis a as equatorial radius and its
+// polar axis c (pck00011 BODYnnn_RADII): measured 2026-12-19, it fits Mimas to 0.14 deg where the full triaxial ellipsoid misses by 2 deg.
+// Phobos and Deimos are excluded from the latitude check: there the implied (c/a)^2 changes from sample to sample (Deimos 0.27 to 0.41), so
+// Horizons follows a shape model no ellipsoid reproduces. Their pole is checked through the longitude (it moves with the pole) and the latitude's sign.
+Vec3 moon_radii(const std::string& n) {
+  if (n == "phobos") return {13.0, 11.4, 9.1};
+  if (n == "deimos") return {7.8, 6.0, 5.1};
+  if (n == "mimas") return {207.8, 196.7, 190.6};
+  if (n == "enceladus") return {256.6, 251.4, 248.3};
+  if (n == "tethys") return {538.4, 528.3, 526.3};
+  if (n == "dione") return {563.4, 561.3, 559.6};
+  if (n == "rhea") return {765.0, 763.1, 762.4};
+  if (n == "iapetus") return {745.7, 745.7, 712.1};
+  if (n == "miranda") return {240.4, 234.2, 232.9};
+  if (n == "ariel") return {581.1, 577.9, 577.7};
+  return {1, 1, 1};
+}
+// planetographic latitude (deg) of the sub-observer point given its planetocentric longitude (east) and latitude (rad)
+double graphic_lat(const std::string& n, double lon_east, double lat_c) {
+  const Vec3 r = moon_radii(n);
+  if (r.x == 1.0 && r.y == 1.0 && r.z == 1.0) {
+    const double ratio = polar_ratio(n);
+    return std::atan(std::tan(lat_c) / (ratio * ratio)) / orient::kDeg;
+  }
+  (void)lon_east;
+  const double ratio = r.z / r.x;
+  return std::atan(std::tan(lat_c) / (ratio * ratio)) / orient::kDeg;
+}
+
+json::Value read_fixture(const char* file) {
+  std::ifstream f(std::string(OHOP_FIXTURE_DIR "/") + file);
+  REQUIRE_MESSAGE(bool(f), file);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  json::Value fx;
+  std::string err;
+  REQUIRE_MESSAGE(json::parse(ss.str(), fx, err), err);
+  return fx;
+}
+
+void check_sub_observer(const json::Value* so, double tol_deg);
 }  // namespace
 
 TEST_CASE("pole, prime meridian and the sub-observer point match Horizons (longitude and latitude < 0.25 deg)") {
@@ -33,14 +74,32 @@ TEST_CASE("pole, prime meridian and the sub-observer point match Horizons (longi
   std::string err;
   REQUIRE_MESSAGE(e.load(OHOP_EPH_FILE, &err), err);
   bodies::set_ephemeris(&e);
-  std::ifstream f(OHOP_FIXTURE_DIR "/horizons_states.json");
-  REQUIRE(bool(f));
-  std::stringstream ss;
-  ss << f.rdbuf();
-  json::Value fx;
-  REQUIRE(json::parse(ss.str(), fx, err));
+  const json::Value fx = read_fixture("horizons_states.json");
   const json::Value* so = fx.get("sub_observer");
   REQUIRE_MESSAGE(so, "run: uv run tools/bake_ephemeris.py fixtures_orient");
+  check_sub_observer(so, 0.25);
+  bodies::set_ephemeris(nullptr);
+}
+
+// v3 small moons: every pck00011 term, against Horizons' sub-Earth points (tools/bake_ephemeris.py fixtures_moons), positions from moons.obe
+TEST_CASE("small moons: pole, prime meridian and sub-observer point match Horizons (< 0.25 deg)") {
+  static eph::Ephemeris e, m;
+  std::string err;
+  REQUIRE_MESSAGE(e.load(OHOP_EPH_FILE, &err), err);
+  REQUIRE_MESSAGE(m.load(OHOP_MOONS_FILE, &err), err);
+  bodies::set_ephemeris(&e);
+  bodies::set_moon_ephemeris(&m);
+  const json::Value fx = read_fixture("horizons_moons.json");
+  const json::Value* so = fx.get("sub_observer");
+  REQUIRE(so);
+  CHECK(so->keys.size() == 13);
+  check_sub_observer(so, 0.25);
+  bodies::set_ephemeris(nullptr);
+  bodies::set_moon_ephemeris(nullptr);
+}
+
+namespace {
+void check_sub_observer(const json::Value* so, double tol_deg) {
   for (size_t k = 0; k < so->keys.size(); ++k) {
     const std::string& name = so->keys[k];
     const int body = bodies::find(name), obs = bodies::find(so->vals[k].str("observer", "earth")), oi = orient::find(name);
@@ -57,23 +116,23 @@ TEST_CASE("pole, prime meridian and the sub-observer point match Horizons (longi
       const double lon_e = sp.lon_east / orient::kDeg, lat = sp.lat / orient::kDeg;
       worst_east = std::max(worst_east, std::abs(wrap180(lon_e - s.num("lon", 0))));
       worst_west = std::max(worst_west, std::abs(wrap180(-lon_e - s.num("lon", 0))));
-      const double ratio = polar_ratio(name);
-      const double lat_g = std::atan(std::tan(sp.lat) / (ratio * ratio)) / orient::kDeg;  // planetographic (== planetocentric for spheres)
+      const double lat_g = graphic_lat(name, sp.lon_east, sp.lat);  // planetographic (== planetocentric for spheres)
       (void)lat;
-      worst_lat = std::max(worst_lat, std::abs(lat_g - s.num("lat", 0)) - 0.25);
+      if (name == "phobos" || name == "deimos") worst_lat = std::max(worst_lat, (lat_g * s.num("lat", 0) > 0 || std::abs(s.num("lat", 0)) < 1.0) ? -1.0 : 1.0);
+      else worst_lat = std::max(worst_lat, std::abs(lat_g - s.num("lat", 0)) - tol_deg);
     }
     const bool east = worst_east < worst_west;
     const double lon_err = std::min(worst_east, worst_west);
     MESSAGE(name << ": longitude convention " << (east ? "east" : "west") << ", worst error " << lon_err << " deg, latitude margin " << worst_lat << " deg");
-    CHECK(lon_err < 0.25);
+    CHECK(lon_err < tol_deg);
     CHECK(worst_lat < 0.0);
     // IAU planetographic longitude: east-positive for the Sun, Earth and Moon and for retrograde rotators (Venus, Uranus, Triton: W decreasing), west-positive
     // otherwise; Pluto and Charon are the exception (W increasing, yet east-positive: the New Horizons convention, IAU 2015) and Horizons follows it
     const bool expect_east = name == "sun" || name == "earth" || name == "moon" || name == "pluto" || name == "charon" || orient::kElements[size_t(oi)].w1 < 0;
     CHECK(east == expect_east);
   }
-  bodies::set_ephemeris(nullptr);
 }
+}  // namespace
 
 // The Moon's pole moves visibly at 1 month/s. It is the IAU series, not a bug: the spin axis precesses about the ecliptic pole every 18.6 years (term E1, the
 // regression of the lunar node) at 1.54 deg from it. Sampled the way the window samples it (60 fps at 1 month/s = 0.507 d per frame) it must be smooth:

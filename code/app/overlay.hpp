@@ -40,15 +40,22 @@ struct OverlayLabel {
 };
 // What-if: where a body whose orbit line is drawn would really be (on the dashed line); drawn as a hollow marker
 struct OverlayGhost { float x = 0, y = 0; int body = -1; unsigned rgba = 0; };
-// A deep-space probe on screen: always a marker (it is metres across); dist as in OverlayLabel
+// A deep-space probe or satellite on screen: a marker, until its 3D model is large enough to be drawn (resolved: the label stays, the marker goes);
+// dist as in OverlayLabel
 struct OverlayProbe {
   float x = 0, y = 0;
   int probe = -1;
   float dist = 0;
   std::string text;
   bool show_text = true;
+  bool resolved = false;
   float tx = 0, ty = 0;
 };
+// is the model of this craft drawn at this distance (Session::fill_craft_ uses the same threshold)?
+inline bool craft_resolved(std::string_view key, double dist, double fov, int h) {
+  const craft::Model* m = craft::model(key);
+  return m && m->bound / std::max(dist, 1e-3) * cam::focal_px(fov, h) >= kCraftMinPx;
+}
 struct Overlay {
   std::vector<OverlayProbe> probes;
   std::vector<OverlayProbe> sats;       // near-Earth satellites (ISS, Hubble), indexed in satellites::catalogue()
@@ -398,6 +405,7 @@ inline void add_probes(Overlay& o, const Session& s, int w, int h, const Overlay
     }
     OverlayProbe m;
     m.x = float(px); m.y = float(py); m.probe = p; m.dist = float(norm(pos - cp));
+    m.resolved = craft_resolved(probes::catalogue()[size_t(p)].key, m.dist, fov, h);
     m.text = probe_text(p, norm(pos - sun));
     m.show_text = opt.labels;
     m.tx = m.x + 8; m.ty = m.y - 0.5f * opt.line_px;
@@ -431,6 +439,7 @@ inline void add_satellites(Overlay& o, const Session& s, int w, int h, const Ove
   if (s.focus_sat < 0 && norm(cp - earth_pos) > 80.0 * R_earth) return;
   const double fov = s.fov_deg * M_PI / 180;
   for (int k = 0; k < int(satellites::catalogue().size()); ++k) {
+    if (k == s.focus_sat && s.riding()) continue;  // the one we ride: its marker is the eye and its ring passes through it
     kepler::State st;
     if (!sat->state_barycentric(k, s.epoch, st)) continue;
     const double period = sat->period_seconds(k);
@@ -465,6 +474,7 @@ inline void add_satellites(Overlay& o, const Session& s, int w, int h, const Ove
     std::snprintf(buf, sizeof buf, "%.*s  %.0f km", int(short_name.size()), short_name.data(), alt_km);
     OverlayProbe m;
     m.x = float(px); m.y = float(py); m.probe = k; m.dist = float(dist);
+    m.resolved = craft_resolved(satellites::catalogue()[size_t(k)].key, dist, fov, h);
     m.text = buf;
     m.show_text = opt.labels;
     m.tx = m.x + 8; m.ty = m.y - 0.5f * opt.line_px;
@@ -550,6 +560,7 @@ inline void add_labels(Overlay& o, const Session& s, int w, int h, const Overlay
   const Vec3 focus_c = drawn(s.body);
   const double R_focus = s.current().radius;
   for (int i = 0; i < int(cat.size()); ++i) {
+    if (!s.shown(i)) continue;
     const Vec3 pb = i == s.body ? focus_c : drawn(i), d = pb - cp;
     const double dist = norm(d);
     OverlayPoint p;
@@ -684,7 +695,7 @@ inline Overlay build_overlay(const Session& s, int w, int h, const OverlayOption
     if (flags) {
       if (opt.moons && !on_probe)
         for (int i = 0; i < int(cat.size()); ++i)
-          if (cat[size_t(i)].parent == s.body && i != s.body) ring_about(i, s.body, kMoonLine);
+          if (cat[size_t(i)].parent == s.body && i != s.body && s.shown(i)) ring_about(i, s.body, kMoonLine);
       if (opt.own && !on_probe && s.current().parent >= 0 && !(opt.planets && s.current().parent == 0)) ring_about(s.body, s.current().parent, kOwnLine);
       if (opt.planets)  // the current body's own line is one of them
         for (int i = 1; i < int(cat.size()); ++i)
@@ -693,7 +704,7 @@ inline Overlay build_overlay(const Session& s, int w, int h, const OverlayOption
       if (a_moons > 0 && !on_probe) {  // the moons of the planet in focus
         const int planet = s.moon_host();
         for (int i = 0; i < int(cat.size()); ++i)
-          if (planet > 0 && cat[size_t(i)].parent == planet) ring_about(i, planet, scale_alpha(kMoonLine, a_moons));
+          if (planet > 0 && cat[size_t(i)].parent == planet && s.shown(i)) ring_about(i, planet, scale_alpha(kMoonLine, a_moons));
       }
       if (a_planets > 0)  // the planets, the focus body's own line (or its planet's) picked out
         for (int i = 1; i < int(cat.size()); ++i)

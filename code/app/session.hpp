@@ -9,6 +9,8 @@
 #include <vector>
 #include <string>
 
+#include "ohop/craft.hpp"
+#include "ohop/eclipse.hpp"
 #include "ohop/events.hpp"
 #include "ohop/landmarks.hpp"
 #include "ohop/probes.hpp"
@@ -51,6 +53,7 @@ inline std::string display_name(std::string_view n) {
 struct Scene {
   gfx::SceneParams params{};  // zeroed: bodies without an atmosphere, ring or texture leave their fields unset
   float exposure = 1;  // tone-map exposure: always 1 now; object brightness is params.gain (Session::object_gain), so the sky never changes with it
+  int drawn = 0;       // bodies the shader loops over (after culling)
 };
 
 enum class Mode { Orbit, Align, Trip };
@@ -74,6 +77,9 @@ constexpr double kSunRadiance = 4.6247e4;  // sigma T^4 / 1361 W m^-2 for T = 57
 constexpr double kNightLightsRadiance = 0.25;
 constexpr double kMeterTarget = 0.4;    // displayed value of the metered body's mean albedo under full sun: leaves headroom for clouds and deserts (2.5 x the mean)
 constexpr double kSunTemperature = 5772.0;
+// v3 block 6, the spacecraft models: drawn once their bounding sphere is this many pixels in radius (smaller, the marker stands for them); the
+// close-up puts the camera at kCloseUpBounds bounding radii; a probe in focus is metered as a surface of albedo kCraftMeterAlbedo in its own sunlight.
+constexpr double kCraftMinPx = 1.5, kCloseUpBounds = 3.0, kCraftMeterAlbedo = 0.5;
 
 class Session {
  public:
@@ -99,6 +105,7 @@ class Session {
   // physical effects, each switchable for comparison (all on by default)
   bool aberration = true, doppler = true, light_time = true, eclipses = true, show_rings = true, atmospheres = true;
   bool show_probes = true;  // markers and paths of the deep-space probes
+  bool cull_bodies = true;  // send the shader only the bodies that can touch the screen (the image is the same bit for bit; off for the selftest)
   bool show_landmarks = true;  // historic and active surface mission pins (Moon, Mars, Venus, Titan)
   bool live_clouds = false;    // near-real-time satellite clouds for Earth within +/-3 days of today (window default: on; headless/tests stay deterministic)
   bool live_clouds_active = false;
@@ -111,6 +118,7 @@ class Session {
   int focus_probe = -1;     // the probe currently orbited by the camera, -1 = orbiting `body`
   int sat_card = -1;        // the LEO satellite whose card is open (index in satellites::catalogue()), -1 = none
   int focus_sat = -1;       // the LEO satellite currently orbited by the camera, -1 = not orbiting a satellite
+  bool ride = false;        // ride along with focus_sat (the astronaut's view); only riding() says whether it is on
   int landmark_card = -1;   // the surface mission whose card is open (index in landmarks::catalogue()), -1 = none
   double night_gain = 0, cloud_strength = 0;              // set by apply_textures() for the focus body (Earth)
   double earth_night_gain = 0, earth_cloud_strength = 0;  // kept across focus changes so Earth keeps clouds & lights as a context body
@@ -136,18 +144,26 @@ class Session {
   int hop_count = 0;           // hops begun (Align entered) since the start: the UI shows its once-per-hop explanation when this changes
 
   // "what if" mode: positions come from an N-body integration started now, with optional mass multipliers
-  std::vector<double> mass_scale = std::vector<double>(18, 1.0);
+  std::vector<double> mass_scale = std::vector<double>(bodies::kCount, 1.0);
   bool whatif() const { return run_ != nullptr; }
+  // v3: whether body i is in the scene now. The small moons exist only where moons.obe covers the date (elsewhere they would sit at their planet's
+  // centre); during a "what if" run, the bodies that take part in it (those that existed when it started; the others would drift in a straight line).
+  bool shown(int i) const { return whatif() ? run_->system().active(size_t(i)) : bodies::exists(i, epoch); }
   unsigned long whatif_id() const { return whatif_gen_; }  // identifies the run: counts every start (the overlay cache keys on it; a pointer could be reused)
   size_t whatif_history_size() const { return run_ ? run_->history_size() : 0; }
   unsigned long whatif_gen_ = 0;
   long seen_clamped_ = 0;
+  size_t seen_merges_ = 0;
+  // the bodies that fell into another during this run (moons into a planet made heavier, planets into a heavier Sun), in order
+  std::vector<nbody::Merge> whatif_merges() const { return run_ ? run_->system().merges() : std::vector<nbody::Merge>{}; }
+  std::string merge_notice_(size_t from) const;  // "Phobos and Deimos fell into Mars ...", defined below with display_name
   void set_whatif(bool on) {
     if (on == whatif()) return;
     if (on) {
       ++whatif_gen_;
       run_ = std::make_shared<nbody::Run>(nbody::System::from_catalogue(epoch, mass_scale), kWhatifHistoryS);
       seen_clamped_ = 0;
+      seen_merges_ = 0;
       bodies::set_override([](void* ctx, int idx, const time::Epoch& t, kepler::State& out) { return static_cast<nbody::Run*>(ctx)->state(idx, t, out); }, run_.get());
       if (cam.distance > max_distance()) { cancel_transition(); zoom_goal_ = 0; cam.distance = max_distance(); }  // beyond the history: come in at once
     } else {
@@ -219,6 +235,7 @@ class Session {
     const auto& cat = bodies::catalogue();
     idx = -1; metres = 0;
     for (int i = 0; i < int(cat.size()); ++i) {
+      if (!shown(i)) continue;
       double d;
       if (exp_host > 0) {
         if (cat[size_t(i)].parent != exp_host) continue;
@@ -243,9 +260,11 @@ class Session {
   double distance_radii() const { return cam.distance / current().radius; }
   double min_distance() const {
     kepler::State st;
-    if (sat_focus_state(st)) return 1.0e4;    // 10 km minimum around a LEO satellite
-    if (probe_focus_state(st)) return 1.0e5;  // 100 km minimum around a probe marker
-    return orbitcam::kMinRadii * current().radius;
+    if (sat_focus_state(st) || probe_focus_state(st)) {  // a craft: just outside its model (10 km / 100 km for a craft without one)
+      if (const craft::Model* m = focus_model()) return 1.2 * m->view_radius();
+      return focus_sat >= 0 ? 1.0e4 : 1.0e5;
+    }
+    return orbitcam::kMinRadii * bodies::bounding_radius(body);  // an ellipsoid (Phobos, Deimos): its long axis, not the mean radius, sets how close the camera comes
   }
   // how far the camera may go: 800 au, but 150 au in a what-if run, whose 30 h history is the light time of the bodies it must draw
   double max_distance() const { return whatif() ? 150.0 * bodies::kAu : orbitcam::kMaxDistance; }
@@ -260,8 +279,12 @@ class Session {
     return mode == Mode::Orbit && focus_sat >= 0 && satellites::active() &&
            satellites::active()->state_barycentric(focus_sat, epoch, st, approx);
   }
+  // Riding along: the eye at the focused LEO satellite, looking out. The frame is the satellite's (x radial, y along-track, z orbit normal):
+  // ahead = y, up = the zenith, and the free look (yaw about the zenith, then pitch) never rolls the horizon.
+  bool riding() const { kepler::State st; return ride && sat_focus_state(st); }
   // Zooming out moves the focus from the body (or focused probe/satellite) to the Sun and turns the frame to the ecliptic, both with weight w.
   double system_w() const {
+    if (riding()) return 0.0;
     kepler::State st;
     if (sat_focus_state(st)) return orbitcam::system_weight(cam.distance, norm(bodies::position(0, epoch) - st.r));
     if (probe_focus_state(st)) return orbitcam::system_weight(cam.distance, norm(bodies::position(0, epoch) - st.r));
@@ -299,15 +322,17 @@ class Session {
   // Where the camera is, in ICRF: the focus plus the camera pose, pushed radially out of any body it would otherwise be inside (closer than 1.2 R).
   // The push is a projection, so it is continuous in time. Everything that needs the camera's place (scene, overlays, hop start) uses this.
   Vec3 camera_position() const {
+    if (riding()) return focus_position();  // at the satellite (w = 0)
     Vec3 pos = focus_position() + orbitcam::pose(cam, frame()).rel;
     const auto& cat = bodies::catalogue();
     const int earth_idx = focus_sat >= 0 ? bodies::find("earth") : -1;
     for (int pass = 0; pass < 4; ++pass) {  // a moon's push can land inside its planet: a few passes settle it
       bool moved = false;
       for (size_t i = 0; i < cat.size(); ++i) {
+        if (!shown(int(i))) continue;
         const Vec3 bp = bodies::position(int(i), epoch), v = pos - bp;
         const double min_r = (int(i) == earth_idx) ? 1.02 : orbitcam::kMinRadii;
-        const double r = norm(v), lim = min_r * cat[i].radius;
+        const double r = norm(v), lim = min_r * bodies::bounding_radius(int(i));
         if (r >= lim) continue;
         pos = bp + lim * (r > 0 ? (1.0 / r) * v : Vec3{1, 0, 0});
         moved = true;
@@ -317,6 +342,16 @@ class Session {
     return pos;
   }
   orbitcam::Pose pose() const {  // relative to the focus; position as camera_position()
+    if (riding()) {
+      const orbitcam::Frame f = body_frame();
+      orbitcam::Pose p;
+      p.basis.fwd = f.y;
+      p.basis.up = f.x;
+      p.basis.right = cross(f.y, f.x);  // right x up = -fwd
+      orbitcam::apply_free_look(p.basis, cam.yaw, cam.pitch);
+      p.rel = {0, 0, 0};
+      return p;
+    }
     orbitcam::Pose p = orbitcam::pose(cam, frame());
     p.rel = camera_position() - focus_position();
     return p;
@@ -329,8 +364,8 @@ class Session {
   }
 
   // ---- views ---------------------------------------------------------------------------------------------------------------------------
-  // The planet whose moons the Moons view shows: the body itself when it has moons, its parent when it is a moon, else -1 (the Sun and the planets
-  // without moons: Mercury, Venus, Mars, Uranus here).
+  // The planet whose moons the Moons view shows: the body itself when it has moons, its parent when it is a moon, else -1 (the Sun, Mercury and Venus;
+  // Mars and Uranus too when the small moons' file is missing or the date is outside it).
   bool own_moons() const { return !moons_of_(body).empty(); }
   int moon_host() const { return own_moons() ? body : (current().parent > 0 ? current().parent : -1); }
   bool has_moons() const { return moon_host() > 0; }
@@ -447,6 +482,7 @@ class Session {
   // Teleport. At w = 0: same distance in body radii and same view direction at the first frame, then the view settles on the new target. In the
   // blended views (w > 0): the camera stays where it is in space and only the view eases to the new focus (the target keeps its distance in metres).
   void select(int idx) {
+    if (idx >= 0 && idx < int(bodies::kCount) && !shown(idx)) return;  // a small moon at a date its ephemeris does not cover
     if (idx >= 0 && mode == Mode::Orbit) { probe_card = -1; sat_card = -1; landmark_card = -1; }
     const bool was_craft = focus_probe >= 0 || focus_sat >= 0;
     if (idx < 0 || mode != Mode::Orbit || (idx == body && !was_craft)) return;
@@ -530,9 +566,74 @@ class Session {
     }
     ease_to_(target_d, false);
   }
+  // the model of the craft in focus (nullptr: no craft in focus, or no model for it)
+  const craft::Model* focus_model() const {
+    if (focus_sat >= 0) return craft::model(satellites::catalogue()[size_t(focus_sat)].key);
+    if (focus_probe >= 0) return craft::model(probes::catalogue()[size_t(focus_probe)].key);
+    return nullptr;
+  }
+  // A close look at the model of the craft in focus: the camera turns to its sunlit side (or beside it, or behind it with the Sun in view) and
+  // eases in to kCloseUpBounds framing radii.
+  enum class CloseUp { Lit, Side, Backlit };
+  void close_up(bool instant = false, CloseUp view = CloseUp::Lit) {
+    const craft::Model* m = focus_model();
+    kepler::State st;
+    if (mode != Mode::Orbit || !m || riding() || !(sat_focus_state(st) || probe_focus_state(st))) return;
+    cancel_transition();
+    glide_.stop();
+    framed_ = FramedKey{};
+    zoom_goal_ = 0;
+    cam.log_off = 0; cam.q_off = quat::Q{};
+    const Vec3 s = normalize(bodies::position(0, epoch) - st.r), north = bodies::ecliptic_to_icrf({0, 0, 1});
+    Vec3 side = cross(s, north);
+    if (norm(side) < 1e-6) side = {1, 0, 0};
+    side = normalize(side);
+    Vec3 dir = view == CloseUp::Lit ? s + 0.8 * side + 0.35 * north : view == CloseUp::Side ? side + 0.3 * s + 0.2 * north : -1.0 * s + 0.3 * side + 0.1 * north;
+    if (focus_sat >= 0 && view == CloseUp::Lit) {  // a satellite: from above as well, so the Earth is behind it
+      const int earth = bodies::find("earth");
+      if (earth >= 0) dir = s + 0.5 * side + 1.2 * normalize(st.r - bodies::position(earth, epoch));
+    }
+    set_direction(normalize(dir));
+    ease_to_(kCloseUpBounds * m->view_radius(), instant);
+  }
+  // Ride along with a LEO satellite (the astronaut's view): focus it if needed, then look ahead along the track. Anything that changes the focus
+  // ends the ride: select_sat clears it, and riding() needs focus_sat.
+  void start_ride(int k) {
+    if (mode != Mode::Orbit) return;
+    if (focus_sat != k) select_sat(k);
+    kepler::State st;
+    if (focus_sat != k || !sat_focus_state(st)) return;
+    cancel_transition();
+    glide_.stop();
+    dragging_ = false;
+    zoom_goal_ = 0;
+    cam.q_off = quat::Q{};
+    cam.log_off = 0;
+    ride = true;
+    cam.yaw = 0;
+    cam.pitch = ride_pitch0();
+  }
+  // back to orbiting the satellite from outside
+  void stop_ride() {
+    if (!ride) return;
+    ride = false;
+    cam.yaw = 0;
+    cam.pitch = 0;
+    if (focus_sat >= 0) ease_to_(1.8e6, false);
+  }
+  // the default look when riding: down by the horizon's dip plus a quarter of the vertical field, so the horizon sits a quarter of the view
+  // below the top edge and the Earth fills the rest
+  double ride_pitch0() const {
+    kepler::State st;
+    const int earth = bodies::find("earth");
+    if (!sat_focus_state(st) || earth < 0) return 0.0;
+    const double R = bodies::catalogue()[size_t(earth)].radius, r = norm(st.r - bodies::position(earth, epoch));
+    return -(std::acos(std::clamp(R / r, -1.0, 1.0)) + 0.25 * fov_deg * M_PI / 180);
+  }
   // Focus and orbit a LEO satellite (ISS, Hubble) above Earth.
   void select_sat(int k) {
     if (mode != Mode::Orbit || k < 0 || k >= int(satellites::catalogue().size())) return;
+    ride = false;
     if (experiment) whatif_end(view_aspect_);
     show_probes = true;
     sat_card = k;
@@ -652,13 +753,13 @@ class Session {
   bool dragging() const { return dragging_; }
   // wheel notches (positive = in): a constant factor per notch, eased over a few frames; never touches time or the orbit rates
   void wheel(double notches) {
-    if (mode != Mode::Orbit || notches == 0) return;
+    if (mode != Mode::Orbit || notches == 0 || riding()) return;  // riding: there is no distance to change
     cancel_transition();
     const double g = zoom_goal_ > 0 ? zoom_goal_ : cam.distance;
     zoom_goal_ = std::clamp(g * std::exp(-0.1 * notches), min_distance(), max_distance());
   }
-  // F: look at the focus again
-  void recentre() { cam.yaw = 0; cam.pitch = 0; }
+  // F: look at the focus again (riding: ahead along the track, the default framing)
+  void recentre() { cam.yaw = 0; cam.pitch = riding() ? ride_pitch0() : 0.0; }
 
   // Sets the date; with an ephemeris loaded, dates outside its span are clamped (never extrapolated) and `notice` says so
   void set_epoch(const time::Epoch& e) {
@@ -722,7 +823,7 @@ class Session {
   // Start a hop to `dest`: first the camera turns about the origin body (along a great circle, by the smallest angle) to a direction from which
   // the straight track leaves the body behind it (Align), then the trip proper.
   bool start_hop(int dest) {
-    if (mode != Mode::Orbit || dest == body || dest < 0) return false;
+    if (mode != Mode::Orbit || dest == body || dest < 0 || !shown(dest)) return false;
     warning.clear();
     glide_.stop();
     dragging_ = false;
@@ -808,6 +909,10 @@ class Session {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         cost_ema_ = 0.75 * cost_ema_ + 0.25 * ms;  // a single hiccup (a page fault, the first frame) must not slow the experiment: the load has to last
         whatif_integration_ms(cost_ema_);
+        if (run_->system().merges().size() > seen_merges_) {  // a body fell into another: it leaves the run, and the user is told
+          whatif_notice = merge_notice_(seen_merges_);
+          seen_merges_ = run_->system().merges().size();
+        }
         if (run_->clamped_queries() > seen_clamped_) {  // a body further away than the run remembers: drawn where it was at the oldest stored time, and said so
           seen_clamped_ = run_->clamped_queries();
           whatif_notice = "Some bodies are further than the simulation remembers (" + std::to_string(int(kWhatifHistoryS / 3600)) + " hours of light), so they are drawn where they were then.";
@@ -817,6 +922,14 @@ class Session {
         const eph::Ephemeris* x = bodies::ephemeris();
         if (x && time::diff(x->end(), epoch) <= 0) { paused = true; whatif_notice = "Reached the end of the ephemeris (" + std::to_string(time::to_calendar(x->end()).year) + "): the simulation stops here."; }
       }
+    }
+    // the body in focus left the dates its ephemeris covers (a small moon outside moons.obe): over to its planet, and say why
+    if (mode == Mode::Orbit && focus_probe < 0 && focus_sat < 0 && !shown(body) && current().parent >= 0) {
+      const std::string gone(current().name);
+      const int host = current().parent;
+      select(host);
+      warning = gone + (whatif() ? " fell into another body and left the simulation" : " has no known position at this date") + ", so the view moved to " +
+                std::string(bodies::catalogue()[size_t(host)].name);
     }
   }
 
@@ -911,6 +1024,12 @@ class Session {
     const double irr = std::pow(bodies::kAu / norm(bodies::position(0, epoch) - bodies::position(i, epoch)), 2);
     return kMeterTarget / std::max(1e-9, b.albedo * irr);
   }
+  // What is metered in orbit: a probe in focus by its own sunlight (it may be far from every body, and its model is what fills the view), else the body
+  double meter_gain_() const {
+    kepler::State st;
+    if (probe_focus_state(st)) return kMeterTarget / std::max(1e-12, kCraftMeterAlbedo * std::pow(bodies::kAu / norm(bodies::position(0, epoch) - st.r), 2));
+    return focus_gain(body);
+  }
   // The per-frame object gain: 2^stops x (auto ? metered gain : 1). During a hop the metered gain blends in log from the origin's to the destination's
   // with the hop's progress; zooming out to the system view it blends in log to 1 (the Sun-focused view is not metered on a planet).
   double object_gain() const {
@@ -922,7 +1041,7 @@ class Session {
         const double w = via_pending ? 0.5 * leg : via_leg2 ? 0.5 + 0.5 * leg : leg;
         g = std::exp((1 - w) * std::log(focus_gain(trip_from)) + w * std::log(focus_gain(trip_to)));
       } else {
-        g = std::exp((1 - system_w()) * std::log(focus_gain(body)));
+        g = std::exp((1 - system_w()) * std::log(meter_gain_()));
       }
     }
     return std::exp2(exposure_stops) * g;
@@ -954,6 +1073,7 @@ class Session {
     p.motion2[0] = float(m.gamma()); p.motion2[1] = float(m.one_minus_beta()); p.motion2[2] = float(m.beta()); p.motion2[3] = float(cat.size());
 
     const int focus = surface_body();
+    int drawn = 0;
     for (size_t i = 0; i < cat.size(); ++i) {
       const bodies::Body& b = cat[i];
       auto pos_of = [&](const time::Epoch& e) { return bodies::position(int(i), e); };
@@ -982,6 +1102,29 @@ class Session {
       const double Db = aberration ? rel::doppler_obs(cobs, m) : 1.0;  // geometric: how much solid angle shrinks (D^-2); the colour factor is computed in the shader
       gfx::BodyParams& bp = p.bodies[i];
       put(bp.dir, c, dist);
+      const Vec3 tri = bodies::triaxial_radii(int(i));  // (0, 0, 0) for a sphere
+      {  // can this body (disc, atmosphere shell, rings, or its point-source Gaussian) touch the screen? The test is a cone about the view axis, conservative
+        double r_ext = std::max({b.radius, tri.x, tri.y, tri.z});
+        if (atmospheres) { const atmosphere::Params ap = atmosphere::for_body(b.name); if (ap.present) r_ext += ap.top; }
+        if (show_rings && (b.name == "saturn" || b.name == "uranus" || b.name == "neptune"))
+          r_ext = std::max(r_ext, 1e3 * rings::kSystems[b.name == "saturn" ? rings::kSaturn : b.name == "uranus" ? rings::kUranus : rings::kNeptune].outer_km);
+        bool keep = !cull_bodies || r_ext >= dist;
+        if (!keep) {
+          const double ang = std::asin(r_ext / dist);
+          if (ang > 0.05) keep = true;  // a large disc: the aberration map is no longer a plain scaling of its radius, keep it
+          else {
+            const Vec3 co = aberration ? rel::to_observer(c, m) : c;
+            const double Dg = aberration ? rel::doppler_obs(co, m) : 1.0;
+            const double tan_half = std::tan(0.5 * fov_deg * M_PI / 180), aspect = double(w) / double(h);
+            const double half_diag = std::atan(tan_half * std::sqrt(1.0 + aspect * aspect));
+            const double px = 2.0 * tan_half / double(h);                 // one pixel at the centre (rad); larger than at the edges
+            const double ext = 1.5 * ang / std::max(Dg, 1e-6) + 4.0 * px;  // the observed radius with room to spare, and the 5-sigma (3 px) point
+            const double off_axis = std::acos(std::clamp(dot(co, ob.basis.fwd), -1.0, 1.0));
+            keep = off_axis <= half_diag + ext;
+          }
+        }
+        if (keep && shown(int(i))) { p.vis[drawn / 4][drawn % 4] = int32_t(i); ++drawn; }
+      }
       bp.phys[0] = float(b.radius);
       bp.phys[1] = float(b.albedo);
       const bool expose_sun = auto_exposure && (int(i) == focus || (focus_probe >= 0 && probes::catalogue()[size_t(focus_probe)].key == "parker"));
@@ -990,24 +1133,50 @@ class Session {
       bp.phys[3] = float(kSunTemperature);
       put(bp.sun, sdir, irr);
       put(bp.obs, cobs, Db);
-      // bodies that can shadow this one, at the emission time of the light we see: its parent, its moons, and the other moons of its planet
+      bp.geo[0] = float(std::asin(std::min(1.0, b.radius / dist)) / std::max(Db, 1e-6));
+      bp.geo[1] = 1.0f;
+      // bodies that can shadow this one, at the emission time of the light we see: its parent, its moons, and the other moons of its planet. Only
+      // those whose umbra or penumbra can reach it: on its sunward side, closer to the line through it towards the Sun than the two radii plus the
+      // penumbra's growth over the gap. Saturn has seven moons and the shader takes six: the nearest to the shadow line come first.
       {
-        int n = 0;
-        for (size_t j = 0; j < cat.size() && n < gfx::kMaxOccluders; ++j) {
+        struct Occ { double score; Vec3 rel; double r; };
+        std::array<Occ, bodies::kCount> occ{};
+        size_t no = 0;
+        const Vec3 pi = bodies::position(int(i), tb);
+        const double alpha_sun = cat[0].radius * std::sqrt(irr) / bodies::kAu;  // angular radius of the Sun seen from the body (irr = (1 au / d)^2)
+        for (size_t j = 0; j < cat.size(); ++j) {
           if (j == i) continue;
           const bool related = cat[j].parent == int(i) || b.parent == int(j) || (b.parent > 0 && cat[j].parent == b.parent);
-          if (!related || cat[j].parent < 0) continue;
-          const Vec3 rel = bodies::position(int(j), tb) - bodies::position(int(i), tb);
-          put(bp.occ[n], rel, cat[j].radius);
-          ++n;
+          if (!related || cat[j].parent < 0 || !shown(int(j))) continue;
+          const Vec3 rel = bodies::position(int(j), tb) - pi;
+          const double along = dot(rel, sdir), reach = b.radius + cat[j].radius + (std::max(along, 0.0) + b.radius) * alpha_sun;
+          if (along <= -(b.radius + cat[j].radius)) continue;  // behind it, seen from the Sun
+          const double lateral = norm(rel - along * sdir);
+          if (lateral >= reach) continue;
+          occ[no++] = {lateral / reach, rel, cat[j].radius};
         }
+        std::sort(occ.begin(), occ.begin() + long(no), [](const Occ& a, const Occ& c) { return a.score < c.score; });
+        int n = 0;
+        for (; n < gfx::kMaxOccluders && size_t(n) < no; ++n) put(bp.occ[n], occ[size_t(n)].rel, occ[size_t(n)].r);
         for (; n < gfx::kMaxOccluders; ++n) put(bp.occ[n], {0, 0, 0}, 0.0);
+      }
+      if (tri.x > 0) {  // v3 triaxial moons (Phobos, Deimos): the shader intersects the ellipsoid in the body frame
+        const int oi = orient::find(b.name);
+        if (oi >= 0) {
+          const orient::Mat3 b2i = orient::body_to_icrf(oi, tb);  // rows ICRF -> body, as for a textured context body
+          auto row = [](float* dd, double x, double y, double z) { dd[0] = float(x); dd[1] = float(y); dd[2] = float(z); dd[3] = 0; };
+          row(bp.rot[0], b2i.r0.x, b2i.r1.x, b2i.r2.x);
+          row(bp.rot[1], b2i.r0.y, b2i.r1.y, b2i.r2.y);
+          row(bp.rot[2], b2i.r0.z, b2i.r1.z, b2i.r2.z);
+          bp.shape[0] = float(tri.x / b.radius); bp.shape[1] = float(tri.y / b.radius); bp.shape[2] = float(tri.z / b.radius); bp.shape[3] = 1.0f;
+        }
       }
       if (atmospheres) {
         const atmosphere::Params ap = atmosphere::for_body(b.name);
         if (ap.present) {
           bp.atm0[0] = float(ap.H_rayleigh); bp.atm0[1] = float(ap.H_mie); bp.atm0[2] = float(ap.top); bp.atm0[3] = float(ap.g);
           put(bp.atm1, ap.beta_rayleigh); put(bp.atm2, ap.beta_mie); put(bp.atm3, ap.beta_abs);
+          put(bp.atm4, ap.beta_ozone, 1 + atmosphere::lut_layer(b.name));  // 0 (no LUT layer) = not drawn
         }
       }
       if (show_rings && (b.name == "saturn" || b.name == "uranus" || b.name == "neptune")) {
@@ -1045,14 +1214,97 @@ class Session {
         }
       }
     }
+    p.cull[0] = 1.0f;
+    p.motion2[3] = float(drawn);
+    s.drawn = drawn;
     p.gain[0] = float(object_gain());  // the tone-map exposure stays 1: only the objects are metered, never the sky
     p.gain[1] = float(earth_night_gain);
     p.gain[2] = float(earth_cloud_strength);
     p.gain[3] = float(bodies::find("earth"));
+    fill_craft_(p, ob, h);
     return s;
   }
 
  private:
+  // The spacecraft models of this frame (v3 block 6): the craft in focus first, then others whose model is resolved, at most gfx::kMaxCraft. Each is
+  // placed where it was when the light now reaching the camera left it, turned by its attitude rule, lit by the Sun (times the visible part of the Sun's
+  // disc, from every body) and by the planet that lights it most. Not in a what-if run (as the markers), and not the satellite being ridden.
+  void fill_craft_(gfx::SceneParams& p, const Observer& ob, int h) const {
+    if (whatif() || !show_probes) return;
+    auto put = [](float* d, Vec3 x, double wv = 0) { d[0] = float(x.x); d[1] = float(x.y); d[2] = float(x.z); d[3] = float(wv); };
+    const double px = 2.0 * std::tan(0.5 * fov_deg * M_PI / 180) / double(h);
+    struct Cand { std::string_view key; const craft::Model* m; Vec3 pos, vel; double ang; bool focus; };
+    std::vector<Cand> cands;
+    auto consider = [&](std::string_view key, bool focus, const auto& state_at) {
+      const craft::Model* m = craft::model(key);
+      kepler::State st;
+      if (!m || !state_at(epoch, st)) return;
+      for (int it = 0; light_time && it < 3; ++it) {  // crafts move at < 1e-3 c: a few fixed-point steps are exact to millimetres
+        kepler::State s2;
+        if (!state_at(time::advance(epoch, -norm(st.r - ob.pos) / trip::kC), s2)) break;
+        st = s2;
+      }
+      const double d = norm(st.r - ob.pos);  // may be inside the bounding sphere (Voyager's close-up is within its boom's reach): rays from inside a part miss it
+      const double ang = m->bound / std::max(d, 1e-3);
+      if (ang < kCraftMinPx * px) return;
+      cands.push_back({key, m, st.r, st.v, ang, focus});
+    };
+    if (const satellites::Satellites* sats = satellites::active())
+      for (int k = 0; k < int(satellites::catalogue().size()); ++k) {
+        if (riding() && k == focus_sat) continue;
+        consider(satellites::catalogue()[size_t(k)].key, k == focus_sat, [&](const time::Epoch& e, kepler::State& s) { return sats->state_barycentric(k, e, s); });
+      }
+    if (const probes::Probes* pr = probes::active())
+      for (int k = 0; k < int(probes::catalogue().size()); ++k)
+        consider(probes::catalogue()[size_t(k)].key, k == focus_probe, [&](const time::Epoch& e, kepler::State& s) { return pr->state(k, e, s); });
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.focus != b.focus ? a.focus : a.ang > b.ang; });
+    const auto& cat = bodies::catalogue();
+    const int earth = bodies::find("earth");
+    int used = 0, nc = 0;
+    for (const Cand& c : cands) {
+      if (nc >= gfx::kMaxCraft || used + int(c.m->parts.size()) > gfx::kMaxParts) continue;
+      const Vec3 sunp = bodies::position(0, epoch), to_s = sunp - c.pos;
+      const double ds = norm(to_s);
+      const Vec3 s = (1.0 / ds) * to_s;
+      double vis = 1.0;
+      if (eclipses)
+        for (size_t j = 1; j < cat.size(); ++j)
+          if (shown(int(j))) vis = std::min(vis, eclipse::sun_visibility({0, 0, 0}, s, cat[0].radius / ds, bodies::position(int(j), epoch) - c.pos, cat[j].radius));
+      // the planet that lights it most: largest (mean disc radiance x the share of the sky it fills)
+      double best = 0, shine_rad = 0, shine_sr = 0;
+      Vec3 shine_dir{1, 0, 0};
+      for (size_t j = 1; j < cat.size(); ++j) {
+        if (!shown(int(j)) || cat[j].albedo <= 0 || cat[j].emissive) continue;
+        const Vec3 pj = bodies::position(int(j), epoch), rel = pj - c.pos, sj = sunp - pj;
+        const double dj = norm(rel), sr = std::min(1.0, cat[j].radius / dj);
+        const double rad = craft::lambert_disc_radiance(cat[j].albedo, std::pow(bodies::kAu / norm(sj), 2), dot(normalize(sj), (-1.0 / dj) * rel));
+        if (rad * sr * sr > best) { best = rad * sr * sr; shine_rad = rad; shine_sr = sr; shine_dir = (1.0 / dj) * rel; }
+      }
+      craft::Context ctx;
+      ctx.r = c.pos; ctx.v = c.vel; ctx.sun = sunp;
+      if (earth >= 0) { const kepler::State es = bodies::state(earth, epoch); ctx.earth = es.r; ctx.earth_v = es.v; }
+      const craft::Axes att = craft::attitude(c.key, ctx);
+      const std::vector<craft::Part> parts = craft::pose(*c.m, att.to_body(s));
+      gfx::CraftParams& cp = p.craft.craft[nc];
+      const Vec3 rel = c.pos - ob.pos;
+      put(cp.pos, rel, c.m->bound);
+      put(cp.sun, s, std::pow(bodies::kAu / ds, 2) * vis);
+      put(cp.shine, shine_dir, shine_rad);
+      cp.misc[0] = float(shine_sr); cp.misc[1] = float(used); cp.misc[2] = float(parts.size()); cp.misc[3] = float(kSunTemperature);
+      cp.flags[0] = 0; cp.flags[1] = 1;
+      for (const craft::Part& q : parts) {
+        gfx::PartParams& pp = p.craft.parts[used++];
+        put(pp.c, rel + att.to_icrf(q.centre), double(int(q.kind)));
+        put(pp.ex, att.to_icrf(q.ex), q.half.x);
+        put(pp.ey, att.to_icrf(q.ey), q.half.y);
+        put(pp.ez, att.to_icrf(q.ez), q.half.z);
+        const craft::Material& mm = craft::materials()[size_t(q.mat)];
+        put(pp.mat, mm.albedo, q.sides);
+        put(pp.spec, mm.spec, mm.shininess);
+      }
+      ++nc;
+    }
+  }
   struct Baseline { time::Epoch epoch; double rate = 1; bool paused = false; int body = 0; views::View view = views::View::Planet; std::vector<double> masses; };
   Baseline base_;
   int cooldown_ = 0;
@@ -1089,7 +1341,7 @@ class Session {
   std::vector<int> moons_of_(int planet) const {
     std::vector<int> m;
     const auto& cat = bodies::catalogue();
-    if (planet > 0) for (int i = 0; i < int(cat.size()); ++i) if (cat[size_t(i)].parent == planet) m.push_back(i);
+    if (planet > 0) for (int i = 0; i < int(cat.size()); ++i) if (cat[size_t(i)].parent == planet && shown(i)) m.push_back(i);
     return m;
   }
   void ease_to_(double target, bool instant) {
@@ -1165,7 +1417,7 @@ class Session {
     double worst = 0;
     bool found = false;
     for (int i = 0; i < int(cat.size()); ++i) {
-      if (i == trip_from || i == trip_to) continue;
+      if (i == trip_from || i == trip_to || !shown(i)) continue;
       const double keep = keep_out(i);
       for (int k = 0; k <= 800; ++k) {
         const trip::Pose px = trip::pose_at(plan, plan.prof.total_tau() * k / 800.0);
@@ -1208,6 +1460,23 @@ class Session {
     mode = Mode::Orbit;
   }
 };
+
+inline std::string Session::merge_notice_(size_t from) const {
+  const std::vector<nbody::Merge> m = whatif_merges();
+  const auto& cat = bodies::catalogue();
+  auto name = [&](int i) { std::string s = display_name(cat[size_t(i)].name); return (s == "Moon" || s == "Sun") ? "the " + s : s; };
+  std::string out;
+  for (size_t k = from; k < m.size();) {  // consecutive merges into the same body in one sentence: "Phobos and Deimos fell into Mars"
+    size_t e = k + 1;
+    while (e < m.size() && m[e].into == m[k].into) ++e;
+    std::string who;
+    for (size_t q = k; q < e; ++q) who += (q == k ? "" : (q + 1 == e ? " and " : ", ")) + name(m[q].body);
+    who[0] = char(std::toupper(static_cast<unsigned char>(who[0])));
+    out += (out.empty() ? "" : " ") + who + " fell into " + name(m[k].into) + ".";
+    k = e;
+  }
+  return out + " With point masses " + (m.size() - from > 1 ? "they" : "it") + " would have passed through and been flung out, so the simulation merges them.";
+}
 
 // "YYYY-MM-DD" or "YYYY-MM-DD HH:MM[:SS]" (also with a 'T'); false if it does not parse
 inline std::string Session::whatif_sentence() const {

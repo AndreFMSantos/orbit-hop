@@ -12,6 +12,7 @@ struct Shot {
   std::vector<float> hdr;       // RGBA, linear, w*h*4
   std::vector<uint8_t> ldr;     // RGBA8 as displayed (BGRA swizzled to RGBA), w*h*4 (empty in HDR10 mode)
   std::vector<uint16_t> ldr16;  // RGBA16 UNORM, PQ-encoded BT.2020, in HDR10 mode
+  std::vector<uint32_t> ldr10;  // A2B10G10R10 UNORM (PQ, BT.2020) as the HDR window's swapchain holds it, in HDR window mode (PostParams::mode 2)
   Timings timings;
 };
 
@@ -44,14 +45,17 @@ class Offscreen {
   void set_hdr10(bool on) { hdr10_ = on; }
   void set_extra(int which, const sky::Skymap* m) { r_.set_extra(which, m); }
   void set_extra_srgb(int which, const surface::SrgbMap* m) { r_.set_extra_srgb(which, m); }
+  void set_atmosphere(int layer, const atmosphere::Params& p, double radius) { r_.set_atmosphere(layer, p, radius); }
+  // a UI image for the HDR window mode (RGBA8, sRGB-encoded, premultiplied, w x h like the next render); empty = none
+  void set_ui(const std::vector<uint8_t>& rgba, int w, int h);
 
  private:
   Context& c_;
   Renderer r_;
-  Image hdr_, ldr_;
+  Image hdr_, ldr_, ui_;
   float bloom_ = 0.0f;
   bool hdr10_ = false;
-  bool ldr_is16_ = false;
+  VkFormat ldr_format_ = VK_FORMAT_UNDEFINED;
   Buffer hdr_buf_, ldr_buf_;
 };
 

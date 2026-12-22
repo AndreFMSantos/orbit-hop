@@ -15,6 +15,11 @@
 #    authors"; Europa, Titan, Pluto, Charon "Access Constraints: None" with "Use Constraints: None" (Europa) or "Please cite authors"
 #    (Titan, Pluto, Charon). Credits are in CREDITS.md (written below). Each GeoTIFF is converted by tools/make_textures.py (4096x2048 JPEG,
 #    east-positive longitude centred on 0, gaps filled) and then deleted; its SHA-256 is checked on download.
+#
+# 3. v3, Phobos and six moons of Saturn (Mimas, Enceladus, Tethys, Dione, Rhea, Iapetus): USGS Astrogeology global mosaics from the bucket behind
+#    its map services (full URLs below; the files carry PDS labels but no credit fields). Same public-domain statements as in 2. The product
+#    pages refuse automated clients, so their credit and licence fields were NOT read: CREDITS.md says so, and the owner confirms them by browser.
+#    Deimos (only an unattributed basemap exists) and the moons of Uranus (no global mosaic) get no map: a flat albedo.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../../data"
@@ -33,12 +38,20 @@ usgs=(
   "callisto|callisto_galileo_voyager_global_mosaic_1km|Callisto_Voyager_GalileoSSI_global_mosaic_1km.tif|e1f0bd2e0e05de605d067d6b5f5ededddaf31ca6c064562a1ca770f15a7dbaa3"
   "titan|titan_cassini_iss_global_mosaic_4005m|Titan_ISS_P19658_Mosaic_Global_4km.tif|ca0fe5f6f9bdba1b6d03245969a42336a010ddc17d636e5e06fffa939d10ca83"
   "triton|triton_voyager_2_global_color_mosaic_600m|Triton_Voyager2_ClrMosaic_GlobalFill_600m.tif|f20ed332e85df469725629b81d3a73ad026897fe561ec59d6245d249a09507db"
+  # v3 (downloaded 2026-12-19): the third field is the full URL
+  "phobos|Phobos Viking mosaic 40 ppd, DLR control|https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Phobos_Viking_Mosaic_40ppd_DLRcontrol.tif|d7934d5b209e5f31ed26297e1e85a4713d8d0aa2906111ffe4b3d60d02ae0ccb"
+  "mimas|Mimas Cassini 8 ppd basemap|https://asc-pds-services.s3.us-west-2.amazonaws.com/wms_basemaps/Saturn/Mimas/Cassini/Mimas_PDS_8ppd_dd360.tif|94ed57366ae1dd0b47376e3b4e86a71263e9833353e3472e19258b59f810ab8f"
+  "enceladus|Enceladus Cassini global mosaic 110 m|https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Enceladus_Cassini_mosaic_global_110m.tif|c9d29292141dd986e52b2a24b692df34701d1dabaee69bcb9fb64ebc6baba335"
+  "tethys|Tethys Cassini global mosaic 293 m|https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Tethys_Cassini_mosaic_global_293m.tif|40723c3ebfaaa52a657827b37309bc84234811db1cf26a21d086e26aba2b3640"
+  "dione|Dione Cassini-Voyager global mosaic 154 m|https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Dione_Cassini_Voyager_mosaic_global_154m.tif|5c5d796c02e3c99fde5dd034e01dd1f25905699a4885843aed445ded955e08b5"
+  "rhea|Rhea Cassini-Voyager global mosaic 417 m|https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Rhea_Cassini_Voyager_mosaic_global_417m.tif|ce537c3c93670a0d4ea5a64b99bffb76ff308727eb3eabeee0a38cf9f6f1abc7"
+  "iapetus|Iapetus Cassini-Voyager global mosaic 783 m|https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Iapetus_Cassini_Voyager_mosaic_global_783m.tif|eb8acdbed3af495102b6ec6d3efce1f03dc6bc39bb43323c23231ce590494d6e"
 )
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$@" | cut -d' ' -f1; else shasum -a 256 "$@" | cut -d' ' -f1; fi; }
-RELEASE_URL="${OHOP_RELEASE_URL:-https://github.com/AndreFMSantos/orbit-hop/releases/download/v2.0.0}"
-PACK_SHA="0c61fc40590cd8d041a9ecd83ca9fdccdd1f2f474ed170759daebf068bb2f4a3"
+RELEASE_URL="${OHOP_RELEASE_URL:-https://github.com/AndreFMSantos/orbit-hop/releases/download/v3.0.0}"
+PACK_SHA="afaa9a1f7d0dfcb1d38881d5ea6128c8c3c9d95dee343c9a84f1664283a349f8"  # v3: the 15 USGS maps (v2: 8, 0c61fc40...)
 need_usgs=0
-for b in pluto charon io europa ganymede callisto titan triton; do
+for b in pluto charon io europa ganymede callisto titan triton phobos mimas enceladus tethys dione rhea iapetus; do
   [ -s "4k_$b.jpg" ] || need_usgs=1
 done
 
@@ -62,7 +75,11 @@ for row in "${usgs[@]}"; do
   [ -s "4k_$body.jpg" ] && continue
   [ -n "$tmp" ] || tmp="$(mktemp -d)"
   echo "fetching $body ($slug)"
-  curl -fsSL -o "$tmp/$file" "https://planetarymaps.usgs.gov/mosaic/$file"
+  case "$file" in
+    http*) url="$file"; file="$(basename "$file")" ;;
+    *) url="https://planetarymaps.usgs.gov/mosaic/$file" ;;
+  esac
+  curl -fsSL -o "$tmp/$file" "$url"
   got="$(sum "$tmp/$file")"
   [ "$got" = "$sum_expected" ] || { echo "SHA-256 mismatch for $file: $got (expected $sum_expected); USGS may have replaced the product, re-check its page and licence" >&2; exit 1; }
   uv run "$here/make_textures.py" "$body" "$tmp/$file" "4k_$body.jpg"
@@ -72,7 +89,7 @@ done
 # 24K & 16K Earth daymaps (NASA Blue Marble, public domain) fetched directly from Wikimedia Commons (24000x12000)
 if [ ! -s "24k_earth_daymap.jpg" ]; then
   bm_url="https://upload.wikimedia.org/wikipedia/commons/8/8f/Whole_world_-_land_and_oceans_12000.jpg"
-  if ! curl -fsSL -A "orbit-hop/2.0" -o "24k_earth_daymap.jpg.part" "$bm_url"; then
+  if ! curl -fsSL -A "orbit-hop/3.0" -o "24k_earth_daymap.jpg.part" "$bm_url"; then
     rm -f "24k_earth_daymap.jpg.part"
     echo "warning: could not fetch 24K Blue Marble; keeping 8k_earth_daymap.jpg" >&2
   else
@@ -97,7 +114,7 @@ fi
 
 if [ ! -s "43k_night_7.jpg" ]; then
   bm_night_url="https://upload.wikimedia.org/wikipedia/commons/a/af/BlackMarble20161km.jpg"
-  if curl -fsSL -A "orbit-hop/2.0" -o "43k_earth_nightmap.jpg.part" "$bm_night_url"; then
+  if curl -fsSL -A "orbit-hop/3.0" -o "43k_earth_nightmap.jpg.part" "$bm_night_url"; then
     if command -v uv >/dev/null 2>&1; then
       uv run --with pillow python3 -c "from PIL import Image; Image.MAX_IMAGE_PIXELS=None; im=Image.open('43k_earth_nightmap.jpg.part'); [im.crop(((i%4)*10800,(i//4)*10800,(i%4+1)*10800,(i//4+1)*10800)).save(f'43k_night_{i}.jpg',quality=90) for i in range(8)]"
     elif command -v magick >/dev/null 2>&1; then
@@ -148,5 +165,27 @@ NASA content "generally are not subject to copyright in the United States", NASA
 The Pluto, Charon, Europa and Titan pages do not repeat the words "public domain"; the products are NASA/USGS works covered by the two statements above.
 Source files are fetched from https://planetarymaps.usgs.gov/mosaic/ (name and SHA-256 in tools/fetch_textures.sh), converted, then deleted.
 Orientation of each map was checked against known surface features (see core/tests/test_textures.cpp).
+
+## Phobos, Mimas, Enceladus, Tethys, Dione, Rhea, Iapetus (4k_*.jpg, v3, fetched 2026-12-19)
+Global mosaics of the USGS Astrogeology Science Center, fetched from the storage behind its map services
+(https://asc-pds-services.s3.us-west-2.amazonaws.com/, paths and SHA-256 in tools/fetch_textures.sh) and converted like the maps above. NASA/USGS
+products covered by the same two public-domain statements. The Astropedia product pages refuse automated clients, so their credit and licence fields
+were not read here: the fields below come from the files themselves, and the rest is TO BE CONFIRMED on the product pages.
+
+| Body | Source file | Credit (from the files) | Page licence fields |
+|---|---|---|---|
+| Phobos | Phobos_Viking_Mosaic_40ppd_DLRcontrol.tif (Viking Orbiter, 40 pixels/degree, DLR control network) | FGDC metadata: originator Phil Stooke; NASA Viking Orbiter images | metadata: Access Constraints None, Use Constraints None (page: to confirm) |
+| Mimas | Mimas_PDS_8ppd_dd360.tif (Cassini ISS, 8 pixels/degree) | credit file in the same folder: "NASA_Cassini Imaging Team" | to confirm |
+| Enceladus | Enceladus_Cassini_mosaic_global_110m.tif (Cassini ISS, 110 m) | Cassini ISS (NASA/JPL-Caltech/SSI); PDS3 label by USGS | to confirm |
+| Tethys | Tethys_Cassini_mosaic_global_293m.tif (Cassini ISS, 293 m) | same | to confirm |
+| Dione | Dione_Cassini_Voyager_mosaic_global_154m.tif (Cassini ISS + Voyager, 154 m) | Cassini ISS and Voyager (NASA/JPL-Caltech/SSI); PDS3 label by USGS | to confirm |
+| Rhea | Rhea_Cassini_Voyager_mosaic_global_417m.tif (Cassini ISS + Voyager, 417 m) | same | to confirm |
+| Iapetus | Iapetus_Cassini_Voyager_mosaic_global_783m.tif (Cassini ISS + Voyager, 783 m) | same | to confirm |
+
+These mosaics are brightness-normalised (each image evened out before mosaicking): they show where the craters, ridges and cliffs are, not the
+true light and dark areas (Iapetus' dark leading side is shown far less dark than it is). The ISIS labels of the Enceladus, Rhea and Iapetus files
+say "PositiveWest", but the data are east-positive, as the features checked in core/tests/test_textures.cpp show.
+Deimos and the moons of Uranus have no map in orbit-hop: Voyager 2 saw only the southern half of Uranus' moons, and the only global map of Deimos
+in the USGS storage (wms_basemaps/Deimos/deimoscyl4.jpg) states neither its source nor its terms.
 EOF
-ls -la
+echo "textures ready: $(ls ./*.jpg | wc -l) maps in $(pwd)"

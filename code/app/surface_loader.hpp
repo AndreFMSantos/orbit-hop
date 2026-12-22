@@ -23,7 +23,7 @@ inline bool try_load_surface(std::string_view body, surface::Loaded& out, int ma
   std::string err;
   const auto t0 = std::chrono::steady_clock::now();
   if (!surface::load(data_path(std::string("textures/") + f), max_width, out, &err)) {
-    std::fprintf(stderr, "no texture for %.*s (%s); flat albedo. Fetch with tools/fetch_textures.sh\n", int(body.size()), body.data(), err.c_str());
+    report_missing_data("textures", err, "bodies without a map get a flat colour (only the first missing map is named)");
     return false;
   }
   std::fprintf(stderr, "texture %s %dx%d in %.2f s\n", f, out.map.w, out.map.h, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -40,7 +40,7 @@ inline bool try_load_surface_srgb(std::string_view body, surface::LoadedSrgb& ou
   std::string err;
   const auto t0 = std::chrono::steady_clock::now();
   if (!surface::load_srgb(data_path(std::string("textures/") + f), max_width, out, &err)) {
-    std::fprintf(stderr, "no texture for %.*s (%s); flat albedo. Fetch with tools/fetch_textures.sh\n", int(body.size()), body.data(), err.c_str());
+    report_missing_data("textures", err, "bodies without a map get a flat colour (only the first missing map is named)");
     return false;
   }
   std::fprintf(stderr, "texture %s %dx%d in %.2f s\n", f, out.map.w, out.map.h, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

@@ -20,6 +20,7 @@
 
 #include "gfx/renderer.hpp"
 #include "ohop/png.hpp"
+#include "ohop/pq.hpp"
 #include "gfx/swapchain.hpp"
 #include "overlay.hpp"
 #include "cloud_loader.hpp"
@@ -57,10 +58,15 @@ class App {
 
     ctx_ = std::make_unique<Context>(ContextOptions{.validate = o.validate, .window = win_});
     sc_ = std::make_unique<Swapchain>(*ctx_, (o.mailbox || !o.shot_path.empty()) ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR);
+    sc_->want_hdr = o.hdr10;
+    ui_.hdr = o.hdr10;
+    ui_.hdr_peak = o.hdr_peak;
+    sc_->set_hdr_metadata(ui_.hdr_peak, ui_.hdr_paper);
     int fw, fh;
     glfwGetFramebufferSize(win_, &fw, &fh);
     if (o.force_w > 0 && o.force_h > 0) { fw = o.force_w; fh = o.force_h; }  // layout checks: a size of our choosing, whatever the compositor does to the window
     sc_->create(uint32_t(std::max(fw, 1)), uint32_t(std::max(fh, 1)));
+    if (o.hdr10) std::printf(sc_->hdr() ? "HDR10 output: A2B10G10R10 in ST 2084 (PQ, BT.2020), peak %.0f nits\n" : "HDR10 output: not offered by this display or driver, using SDR (peak %.0f nits ignored)\n", double(o.hdr_peak));
     r_ = std::make_unique<Renderer>(*ctx_, o.shader_dir);
     if (o.sky) {
       sky::Skymap map;
@@ -102,6 +108,7 @@ class App {
       }
       destroy_present_semaphores();
       destroy_image(*ctx_, hdr_);
+      destroy_image(*ctx_, ui_img_);
     }
     r_.reset();
     sc_.reset();
@@ -118,6 +125,13 @@ class App {
     hdr_ = create_image(*ctx_, sc_->extent, Renderer::kHdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                          Renderer::hdr_mips(sc_->extent.width, sc_->extent.height));
     r_->bind_hdr(hdr_.view);
+    // HDR10: ImGui draws into its own RGBA8 image (premultiplied, sRGB-encoded), which the tone-map composites in linear light; SDR: straight onto the swapchain
+    r_->bind_ui(VK_NULL_HANDLE);
+    destroy_image(*ctx_, ui_img_);
+    if (sc_->hdr()) {
+      ui_img_ = create_image(*ctx_, sc_->extent, Renderer::kLdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      r_->bind_ui(ui_img_.view);
+    }
   }
   void make_present_semaphores() {
     present_.resize(sc_->images.size());
@@ -204,6 +218,7 @@ class App {
     make_targets();
     make_present_semaphores();
     ++recreations_;
+    if (sc_->hdr()) ++hdr_recreations_;
   }
 
   // upload the current body's texture when the body changed (a one-off hitch of a few hundred ms while the JPEG is decoded)
@@ -256,7 +271,7 @@ class App {
       const float r = 5.5f * k;
       const bool sel = p.probe == s_.probe_card;
       const ImU32 col = ui_theme::u32(sel ? ui_theme::kAccent : ui_theme::kText, 0.95f);
-      dl->AddQuad({c.x, c.y - r}, {c.x + r, c.y}, {c.x, c.y + r}, {c.x - r, c.y}, col, 1.3f * k);
+      if (!p.resolved) dl->AddQuad({c.x, c.y - r}, {c.x + r, c.y}, {c.x, c.y + r}, {c.x - r, c.y}, col, 1.3f * k);  // its model is drawn instead
       if (p.show_text) {
         const ImVec2 t = at(p.tx, p.ty + 1.0f), ts = ImGui::CalcTextSize(p.text.c_str());
         dl->AddRectFilled({t.x - 4 * k, t.y - 1 * k}, {t.x + ts.x + 4 * k, t.y + ts.y + 1 * k}, IM_COL32(4, 6, 10, 150), 4.0f * k);
@@ -268,7 +283,7 @@ class App {
       const float r = 5.5f * k;
       const bool sel = p.probe == s_.sat_card;
       const ImU32 col = sel ? ui_theme::u32(ui_theme::kAccent, 0.98f) : IM_COL32(112, 224, 255, 245);
-      dl->AddQuad({c.x, c.y - r}, {c.x + r, c.y}, {c.x, c.y + r}, {c.x - r, c.y}, col, 1.4f * k);
+      if (!p.resolved) dl->AddQuad({c.x, c.y - r}, {c.x + r, c.y}, {c.x, c.y + r}, {c.x - r, c.y}, col, 1.4f * k);
       if (p.show_text) {
         const ImVec2 t = at(p.tx, p.ty + 1.0f), ts = ImGui::CalcTextSize(p.text.c_str());
         dl->AddRectFilled({t.x - 4 * k, t.y - 1 * k}, {t.x + ts.x + 4 * k, t.y + ts.y + 1 * k}, IM_COL32(4, 6, 10, 150), 4.0f * k);
@@ -363,21 +378,36 @@ class App {
     PostParams post;
     post.exposure = scene.exposure;
     post.bloom = ui_.bloom;
-    r_->record(f.cmd, slot_, p, post, hdr_, sc_->images[idx], sc_->views[idx]);  // leaves the swapchain image in COLOR_ATTACHMENT
-
-    VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    a.imageView = sc_->views[idx];
-    a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    ri.renderArea = {{0, 0}, sc_->extent};
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = 1;
-    ri.pColorAttachments = &a;
-    vkCmdBeginRendering(f.cmd, &ri);
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), f.cmd);
-    vkCmdEndRendering(f.cmd);
+    const bool hdr = sc_->hdr();
+    auto draw_imgui = [&](VkImageView target, bool clear) {
+      VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+      a.imageView = target;
+      a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      a.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+      a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      a.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};  // transparent: the scene shows through where nothing is drawn
+      VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+      ri.renderArea = {{0, 0}, sc_->extent};
+      ri.layerCount = 1;
+      ri.colorAttachmentCount = 1;
+      ri.pColorAttachments = &a;
+      vkCmdBeginRendering(f.cmd, &ri);
+      ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), f.cmd);
+      vkCmdEndRendering(f.cmd);
+    };
+    if (hdr) {  // UI first, into its own image; then the tone-map writes PQ into the swapchain with the UI composited
+      post.mode = 2.0f;
+      post.paper_white = ui_.hdr_paper;
+      post.peak = ui_.hdr_peak;
+      post.ui_white = ui_.hdr_ui_white;
+      transition(f.cmd, ui_img_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      draw_imgui(ui_img_.view, true);
+      transition(f.cmd, ui_img_.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      r_->record(f.cmd, slot_, p, post, hdr_, sc_->images[idx], sc_->views[idx], sc_->format);  // leaves the swapchain image in COLOR_ATTACHMENT
+    } else {
+      r_->record(f.cmd, slot_, p, post, hdr_, sc_->images[idx], sc_->views[idx]);  // leaves the swapchain image in COLOR_ATTACHMENT
+      draw_imgui(sc_->views[idx], false);
+    }
     Buffer grab;
     const bool scripted = !o_.shot_path.empty() && frames_ == 10;
     const bool capture = scripted || !pending_shot_.empty();
@@ -425,7 +455,15 @@ class App {
       const size_t n = size_t(w) * h;
       std::vector<uint8_t> rgb(n * 3);
       const uint8_t* src = static_cast<const uint8_t*>(grab.mapped);
-      for (size_t i = 0; i < n; ++i) { rgb[3 * i] = src[4 * i + 2]; rgb[3 * i + 1] = src[4 * i + 1]; rgb[3 * i + 2] = src[4 * i]; }  // BGRA -> RGB
+      if (hdr) {  // PQ (BT.2020) -> an sRGB preview: the scene as the SDR window shows it; the UI white comes out at its nits over the reference white
+        const uint32_t* px = static_cast<const uint32_t*>(grab.mapped);
+        for (size_t i = 0; i < n; ++i) {
+          const auto c = hdr10::preview_srgb8(px[i], ui_.hdr_paper);
+          rgb[3 * i] = c[0]; rgb[3 * i + 1] = c[1]; rgb[3 * i + 2] = c[2];
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) { rgb[3 * i] = src[4 * i + 2]; rgb[3 * i + 1] = src[4 * i + 1]; rgb[3 * i + 2] = src[4 * i]; }  // BGRA -> RGB
+      }
       destroy_buffer(*ctx_, grab);
       const std::string path = scripted ? o_.shot_path : pending_shot_;
       pending_shot_.clear();
@@ -471,6 +509,10 @@ class App {
       int fw, fh;
       glfwGetFramebufferSize(win_, &fw, &fh);
       if (fw == 0 || fh == 0) { glfwWaitEvents(); continue; }  // minimised
+      if (ui_.hdr != sc_->want_hdr) { sc_->want_hdr = ui_.hdr; recreate(sc_->extent.width, sc_->extent.height); }  // the Advanced switch: a new swapchain in the other format
+      if (ui_.hdr_peak != meta_peak_ || ui_.hdr_paper != meta_paper_) { meta_peak_ = ui_.hdr_peak; meta_paper_ = ui_.hdr_paper; sc_->set_hdr_metadata(meta_peak_, meta_paper_); }
+      ui_.hdr_available = sc_->hdr_offered;
+      ui_.hdr_active = sc_->hdr();
       if (!forced && (stale_ || uint32_t(fw) != sc_->extent.width || uint32_t(fh) != sc_->extent.height)) { recreate(uint32_t(fw), uint32_t(fh)); stale_ = false; }
       if (forced) stale_ = false;
 
@@ -512,8 +554,13 @@ class App {
                 s_.select_probe(pr);
               } else {
                 const int hit = overlay_cache_.ov.pick(float(x * sx), float(y * sy), r);
-                if (hit >= 0) s_.select_framed(hit);
-                else { s_.probe_card = -1; s_.sat_card = -1; s_.landmark_card = -1; }
+                if (s_.riding() && (hit < 0 || hit == s_.body)) {
+                  // riding along: the Earth below fills the view, a click on it is a look-around gesture; the card (with Leave) stays open
+                } else if (hit >= 0) {
+                  s_.select_framed(hit);
+                } else {
+                  s_.probe_card = -1; s_.sat_card = -1; s_.landmark_card = -1;
+                }
               }
             }
           }
@@ -524,9 +571,9 @@ class App {
       const double look_k = std::max(0.002, s_.fov_deg * M_PI / 180 / 900.0) * (s_.invert_mouse ? -1.0 : 1.0);  // free look: ~ one pixel of view angle per pixel
       if ((left_down_ || right_down_) && (dx != 0 || dy != 0)) ui_on_drag(ui_);  // any use of the scene dismisses the first-start hint
       if (!ui && trusted && input_.scroll != 0) ui_on_drag(ui_);
-      if (left_down_ && s_.mode == Mode::Orbit) {
+      if (left_down_ && s_.mode == Mode::Orbit && !s_.riding()) {
         s_.drag_pixels(dx, dy, int(sc_->extent.width), int(sc_->extent.height));  // grab the planet
-      } else if ((left_down_ && s_.mode != Mode::Orbit) || right_down_) {
+      } else if (left_down_ || right_down_) {  // look around (always when riding along with a satellite)
         s_.cam.yaw = std::remainder(s_.cam.yaw + dx * look_k, 2 * M_PI);
         s_.cam.pitch = std::clamp(s_.cam.pitch + dy * look_k, -1.5, 1.5);
       }
@@ -587,6 +634,7 @@ class App {
       const uint32_t w = 16 + rng() % 1900, h = 16 + rng() % 1000;
       glfwSetWindowSize(win_, int(w), int(h));  // a tiling compositor may ignore this; the swapchain extent below is what is tested
       glfwPollEvents();
+      if (o_.hdr10) sc_->want_hdr = (i / 10) % 2 == 0;  // with --hdr10: switch between HDR10 and SDR every ten recreations
       recreate(w, h);
       for (int k = 0; k < 2; ++k) {
         const Frame fr = draw_frame();
@@ -596,7 +644,7 @@ class App {
     }
     vkDeviceWaitIdle(ctx_->device);
     const bool ok = validation_errors() == 0 && validation_warnings() == 0 && recreations_ >= o_.stress_resizes;
-    std::printf("%s resize stress: %d swapchain recreations, %d frames drawn, final %ux%u, %d validation errors, %d warnings\n", ok ? "PASS" : "FAIL", recreations_, drawn,
+    std::printf("%s resize stress: %d swapchain recreations (%d in HDR10), %d frames drawn, final %ux%u, %d validation errors, %d warnings\n", ok ? "PASS" : "FAIL", recreations_, hdr_recreations_, drawn,
                 sc_->extent.width, sc_->extent.height, validation_errors(), validation_warnings());
     return ok ? 0 : 1;
   }
@@ -610,6 +658,9 @@ class App {
   OverlayCache overlay_cache_;  // the overlay of the frame on screen (its markers: a click picks from them), rebuilt only when its inputs change
   views::ClickTracker click_;
   std::string pending_shot_;
+  Image ui_img_;  // HDR10 only: the UI layer
+  float meta_peak_ = 0, meta_paper_ = 0;
+  int hdr_recreations_ = 0;
   bool key_f12_ = false;
   bool layout_fail_ = false, started_ = false;
   double ui_dt_ = 1.0 / 60;

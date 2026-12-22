@@ -12,6 +12,9 @@
   uv run tools/bake_ephemeris.py fixtures_lt # adds light-time vectors from Earth (VEC_CORR=LT) to the fixtures
   uv run tools/bake_ephemeris.py fixtures_orient # adds Horizons sub-observer lon/lat (IAU orientation oracle)
   uv run tools/bake_ephemeris.py physical   # GM and mean radius of every body, parsed from Horizons OBJ_DATA, printed for review
+  uv run tools/bake_ephemeris.py bake_moons      # the small moons    (data/ephemeris/moons.obe, ~2.1M rows from Horizons, cached in data/ephemeris/raw)
+  uv run tools/bake_ephemeris.py fixtures_moons  # their off-node states, 1977-2040, and sub-observer points (core/tests/fixtures/horizons_moons.json)
+  uv run tools/bake_ephemeris.py physical_moons  # GM and mean radius of the small moons
 
 Requests: VECTORS, geometric states (VEC_CORR=NONE), ICRF axes, TDB, km and km/s; planets and the Sun relative to the solar-system barycentre
 (500@0), moons relative to their planet. Sequential, one second apart, cached in data/ephemeris/raw/. Nothing about the user is sent.
@@ -93,7 +96,11 @@ def plan(L):
 
 def fetch_body(key, hid, ctr, L):
     h, seg_min, nseg = plan(L)
-    n = nseg * 6 + 1
+    return fetch_rows(key, hid, center_arg(ctr), h, nseg * 6 + 1), h, seg_min, nseg
+
+
+def fetch_rows(key, hid, center, h, n):
+    """n states every h minutes from T0, in requests of 20000 rows, cached in RAW."""
     RAW.mkdir(parents=True, exist_ok=True)
     out, j = [], 0
     while j < n:
@@ -102,7 +109,7 @@ def fetch_body(key, hid, ctr, L):
         if cache.exists():
             a = np.loadtxt(cache, delimiter=",")
         else:
-            txt = horizons({"COMMAND": hid, "CENTER": center_arg(ctr), "START_TIME": fmt(T0_DT + timedelta(minutes=j * h)),
+            txt = horizons({"COMMAND": hid, "CENTER": center, "START_TIME": fmt(T0_DT + timedelta(minutes=j * h)),
                             "STOP_TIME": fmt(T0_DT + timedelta(minutes=j1 * h)), "STEP_SIZE": f"{h} min"})
             a = rows(txt)
             np.savetxt(cache, a, delimiter=",", fmt="%.17g")
@@ -111,19 +118,19 @@ def fetch_body(key, hid, ctr, L):
             raise SystemExit(f"{key}: expected {j1 - j + 1} rows, got {len(a)}")
         out.append(a)
         j = j1 + 1
-    return np.vstack(out), h, seg_min, nseg
+    return np.vstack(out)
 
 
-def cheb_fit(samples, seg_seconds):
-    """samples: 7 x 6 (km, km/s) at x = -1 + k/3. Returns 3 x NCOEF coefficients (km)."""
-    x = np.linspace(-1, 1, 7)
-    V = np.polynomial.chebyshev.chebvander(x, NCOEF - 1)
+def cheb_fit(samples, seg_seconds, ncoef=NCOEF):
+    """samples: m x 6 (km, km/s) at m uniform x from -1 to 1 (7 for the planets). Returns 3 x ncoef coefficients (km)."""
+    x = np.linspace(-1, 1, len(samples))
+    V = np.polynomial.chebyshev.chebvander(x, ncoef - 1)
     dV = np.zeros_like(V)
-    for n in range(NCOEF):
-        c = np.zeros(NCOEF); c[n] = 1
+    for n in range(ncoef):
+        c = np.zeros(ncoef); c[n] = 1
         dV[:, n] = np.polynomial.chebyshev.chebval(x, np.polynomial.chebyshev.chebder(c)) if n > 0 else 0.0
     A = np.vstack([V, dV])
-    coef = np.zeros((3, NCOEF))
+    coef = np.zeros((3, ncoef))
     for ax in range(3):
         b = np.concatenate([samples[:, ax], samples[:, 3 + ax] * seg_seconds / 2])
         coef[ax] = np.linalg.lstsq(A, b, rcond=None)[0]
@@ -219,6 +226,109 @@ def fixtures_orient(per_body=8):
         time.sleep(1.0)
     FIX.write_text(json.dumps(data, separators=(",", ":")))
     print("wrote", FIX, FIX.stat().st_size, "bytes")
+
+
+# ---- small moons (v3) ----------------------------------------------------------------------------------------------------------------------
+# A file of their own so that the planets' file stays as it is. Same OBE1 layout, but EVERY series is relative to the barycentre of its planet's
+# system (centre field -1 means that here): first "<planet>_c", the planet's centre, then the moons. The app draws a moon at
+#     planet (from the planets' file) + moon - <planet>_c,
+# a purely local difference. Why not the planet's centre directly: it wobbles with the other moons (Titan moves Saturn by ~290 km over 16 days,
+# Titania moves Uranus by ~17 km over 8.7 days), motion that is fast against an outer moon's orbit and does not fit its polynomial (Oberon relative
+# to Uranus' centre: 27 km off between the nodes). Why not chain to the barycentre's own position: Horizons' satellite ephemerides use a system
+# barycentre that is not DE441's (799 rel SSB minus 7 rel SSB is 495 km from 799 rel 7 on 2009-06-17 and 1236 km on 2026-12-19, while 704 rel 7
+# minus 799 rel 7 equals 704 rel 799 to 0.1 m), so only differences taken inside the satellite solution are consistent with the planet's own
+# position.
+# Segments, samples and coefficients per moon were chosen by measurement (scratch scan of 2 orbits at P/144, 2026-12-19): the cheapest choice that
+# leaves under ~300 m between the nodes, against the 1 km plan limit (the planets' own). Content the fit has to follow besides the Kepler ellipse:
+# the eccentricity harmonics (Mimas e = 0.02) and the other moons' pull (Oberon: 0.4-1.3 km at 2.2-3.9 days, so half-orbit segments).
+MOONS_OUT = OUT.with_name("moons.obe")
+MOONS_FIX = FIX.with_name("horizons_moons.json")
+# planet, Horizons id, id of its system barycentre, segment days of the centre's wobble (Mimas, 0.94 d, is the fastest term for Saturn; the
+# amplitudes are below 300 km, so 9 samples and 12 coefficients over 2 days leave well under a metre)
+MOON_SYSTEMS = [("mars", "499", "4", 16.0), ("saturn", "699", "6", 2.0), ("uranus", "799", "7", 2.0)]
+SYS_NSAMP, SYS_NCOEF = 9, 12
+# key, Horizons id, planet, sidereal period in days (JPL SSD mean elements), orbits per segment, samples per segment, coefficients
+MOONS = [
+    ("phobos", "401", "mars", 0.31891, 1.0, 9, 16), ("deimos", "402", "mars", 1.26244, 1.0, 9, 12),
+    ("mimas", "601", "saturn", 0.94242, 1.0, 13, 20), ("enceladus", "602", "saturn", 1.37022, 1.0, 9, 16),
+    ("tethys", "603", "saturn", 1.88780, 1.0, 9, 16), ("dione", "604", "saturn", 2.73692, 1.0, 13, 20),
+    ("rhea", "605", "saturn", 4.51821, 1.0, 13, 20), ("iapetus", "608", "saturn", 79.3215, 0.25, 13, 20),
+    ("miranda", "705", "uranus", 1.41348, 1.0, 9, 16), ("ariel", "701", "uranus", 2.52038, 1.0, 13, 20),
+    ("umbriel", "702", "uranus", 4.14418, 0.5, 13, 20), ("titania", "703", "uranus", 8.70587, 0.5, 13, 20),
+    ("oberon", "704", "uranus", 13.46324, 0.5, 13, 20),
+]
+
+
+def moon_plan(days, nsamp):
+    h = max(1, int(days * 1440 / (nsamp - 1)))  # minutes, rounded down: a segment is a little shorter than asked
+    seg_min = (nsamp - 1) * h
+    return h, seg_min, math.ceil(SPAN_DAYS * 1440 / seg_min)
+
+
+def bake_series(key, hid, center, days, nsamp, ncoef):
+    h, seg_min, nseg = moon_plan(days, nsamp)
+    print("fetching", key, flush=True)
+    data = fetch_rows(f"{key}@{center.split('@')[1]}", hid, center, h, nseg * (nsamp - 1) + 1)  # the centre is in the cache name
+    seg_s = seg_min * 60
+    coefs = np.zeros((nseg, 3, ncoef))
+    for s in range(nseg):
+        coefs[s] = cheb_fit(data[(nsamp - 1) * s: (nsamp - 1) * s + nsamp], seg_s, ncoef)
+    t0 = round((T0_JD - J2000_JD) * 86400)
+    hdr = struct.pack("<16si", key.encode().ljust(16, b"\0"), -1) + struct.pack("<dqII", float(seg_s), t0, nseg, ncoef)
+    print(f"  {key}: {nseg} segments of {seg_min / 1440:.4f} d ({h} min steps), {ncoef} coefficients, {len(data)} rows")
+    return hdr + coefs.astype("<f8").tobytes(), len(data)
+
+
+def bake_moons():
+    blobs, total = [], 0
+    bary = {planet: b for planet, _, b, _ in MOON_SYSTEMS}
+    for planet, hid, b_id, days in MOON_SYSTEMS:
+        b, n = bake_series(planet + "_c", hid, "500@" + b_id, days, SYS_NSAMP, SYS_NCOEF)
+        blobs.append(b); total += n
+    for key, hid, planet, period, orbits, nsamp, ncoef in MOONS:
+        b, n = bake_series(key, hid, "500@" + bary[planet], period * orbits, nsamp, ncoef)
+        blobs.append(b); total += n
+    MOONS_OUT.write_bytes(b"OBE1" + struct.pack("<I", len(blobs)) + b"".join(blobs))
+    print("wrote", MOONS_OUT, MOONS_OUT.stat().st_size, "bytes from", total, "rows")
+
+
+def fixtures_moons(per_body=12, per_body_orient=6):
+    """Random off-node states relative to the planet (1977-2040), and sub-observer points seen from Earth (the IAU orientation oracle)."""
+    rng = random.Random(20261219)
+    res = {"source": "JPL Horizons API, VECTORS, VEC_CORR=NONE, ICRF axes, TDB, km and km/s, relative to the planet's centre; sub_observer: "
+                     "OBSERVER table, quantity 14, from Earth's centre, TT",
+           "unit": "km, km/s", "bodies": {}, "sub_observer": {}}
+    for key, hid, planet, *_ in MOONS:
+        jds = sorted(round(rng.uniform(T0_JD + 3, T0_JD + SPAN_DAYS - 3), 6) for _ in range(per_body))
+        a = rows(horizons({"COMMAND": hid, "CENTER": center_arg(planet), "TLIST": " ".join(f"{j:.6f}" for j in jds)}))
+        res["bodies"][key] = {"center": planet, "samples": [{"t": round((j - J2000_JD) * 86400, 3), "state": [float(v) for v in r]} for j, r in zip(jds, a)]}
+        time.sleep(1.0)
+        jds = sorted(round(rng.uniform(T0_JD + 3, T0_JD + SPAN_DAYS - 3), 6) for _ in range(per_body_orient))
+        url = API + "?" + urllib.parse.urlencode({"format": "json", "COMMAND": f"'{hid}'", "OBJ_DATA": "NO", "MAKE_EPHEM": "YES", "EPHEM_TYPE": "OBSERVER",
+                                                  "CENTER": "'500@399'", "TLIST": "'" + " ".join(f"{j:.6f}" for j in jds) + "'", "QUANTITIES": "14",
+                                                  "ANG_FORMAT": "DEG", "CSV_FORMAT": "YES", "TIME_TYPE": "TT"})
+        txt = json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "orbit-hop-bake/1.0"}), timeout=60))["result"]
+        body = txt.split("$$SOE")[1].split("$$EOE")[0].strip().splitlines()
+        vals = [[float(x) for x in l.split(",")[3:5]] for l in body]
+        res["sub_observer"][key] = {"observer": "earth", "samples": [{"t": round((j - J2000_JD) * 86400, 3), "lon": v[0], "lat": v[1]} for j, v in zip(jds, vals)]}
+        print("moon fixtures", key, flush=True)
+        time.sleep(1.0)
+    MOONS_FIX.write_text(json.dumps(res, separators=(",", ":")))
+    print("wrote", MOONS_FIX, MOONS_FIX.stat().st_size, "bytes")
+
+
+def physical_moons():
+    for key, hid, *_ in MOONS:
+        url = API + "?" + urllib.parse.urlencode({"format": "json", "COMMAND": f"'{hid}'", "OBJ_DATA": "YES", "MAKE_EPHEM": "NO"})
+        txt = json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "orbit-hop-bake/1.0"}), timeout=60))["result"]
+        head = txt.split("$$SOE")[0] if "$$SOE" in txt else txt
+        gm = re.search(r"GM[^=\n]*?km\^3/s\^2\)?\s*=\s*([0-9.]+)", head)
+        rad = re.search(r"(?:Mean [Rr]adius|Radius)[^=\n]*?\(km\)\s*=\s*([0-9.]+(?:\s*x\s*[0-9.]+)*)", head)
+        alb = re.search(r"(?:Geometric [Aa]lbedo|Geometric Albedo)\s*=\s*([0-9.]+)", head)
+        print(f"{key:10s} GM {gm.group(1) if gm else '?':>14s} km^3/s^2   radius {rad.group(1) if rad else '?':>22s} km   geometric albedo {alb.group(1) if alb else '?'}")
+        if not (gm and rad):
+            print(head[:2500])
+        time.sleep(1.0)
 
 
 # ---- probes --------------------------------------------------------------------------------------------------------------------------------
@@ -343,4 +453,5 @@ def physical():
 
 
 if __name__ == "__main__":
-    {"bake": bake, "bake_probes": bake_probes, "fixtures_probes": fixtures_probes, "fixtures_history": fixtures_history, "fixtures": fixtures, "fixtures_lt": fixtures_lt, "fixtures_orient": fixtures_orient, "physical": physical}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()
+    {"bake": bake, "bake_probes": bake_probes, "fixtures_probes": fixtures_probes, "fixtures_history": fixtures_history, "fixtures": fixtures, "fixtures_lt": fixtures_lt, "fixtures_orient": fixtures_orient, "physical": physical,
+     "bake_moons": bake_moons, "fixtures_moons": fixtures_moons, "physical_moons": physical_moons}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()

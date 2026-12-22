@@ -97,3 +97,10 @@ TEST_CASE("Satellite trajectory is continuous over a full orbit") {
     prev = cur;
   }
 }
+
+TEST_CASE("satellites::find returns the catalogue index of a key, -1 for an unknown one") {
+  CHECK(ohop::satellites::find("iss") == 0);
+  CHECK(ohop::satellites::find("hubble") == 1);
+  CHECK(ohop::satellites::find("tiangong") == -1);
+  CHECK(ohop::satellites::find("") == -1);
+}

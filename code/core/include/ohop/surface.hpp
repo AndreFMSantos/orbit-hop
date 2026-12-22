@@ -32,6 +32,13 @@ inline const char* texture_file(std::string_view body) {
   if (body == "titan") return "4k_titan.jpg";
   if (body == "triton") return "4k_triton.jpg";
   if (body == "charon") return "4k_charon.jpg";
+  if (body == "phobos") return "4k_phobos.jpg";
+  if (body == "mimas") return "4k_mimas.jpg";
+  if (body == "enceladus") return "4k_enceladus.jpg";
+  if (body == "tethys") return "4k_tethys.jpg";
+  if (body == "dione") return "4k_dione.jpg";
+  if (body == "rhea") return "4k_rhea.jpg";
+  if (body == "iapetus") return "4k_iapetus.jpg";
   return nullptr;
 }
 

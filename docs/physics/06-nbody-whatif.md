@@ -18,3 +18,22 @@ Mercury's 49 km is mostly general relativity (the point-mass model has none); Sa
 ## Long runs and history (2026-11-25)
 `nbody::Run` keeps a 30 h history at 60 s cadence (1802 states at most however long the run; the light-time solver reads it with cubic Hermite). 8 h was too short: a camera at the 150 au limit sees Neptune 20 h back, and 200 au is 27.7 h of light. A lookup older than a full history is counted (`clamped_queries`) and the session shows "Some bodies are further than the simulation remembers" once; Jupiter x100 does reach that (planets thrown out to 60 h of light, 437 au). Measured: 1600 frames at 1 month/s from 2037-11 to the ephemeris end with the camera at 150 au, finite, 1802 states. The result sentence names the body that moved most relative to its planet, checked for Titan (373,049 km after 20 days at x100), Triton (300,076), Charon (14,498), the Moon (643,271) and Io x100 (Ganymede 614,923).
 
+
+## v3: 31 bodies, pruned pairs, merges (2026-12-19)
+With the 13 small moons (see 12-small-moons):
+- **Pairs.** The attraction between moons of two different planets is left out, in the forces and in `energy()`, so the model is still an exact Hamiltonian. These were 172 of 465 pairs for pulls below 2e-11 m/s². One 60 Hz frame at 1 month/s now costs 4.35 ms instead of 6.55 ms (2.00 ms for the v2 bodies).
+- **Bodies absent at the start.** A small moon with no ephemeris at the start date takes no part and rides on its planet.
+- **Merges.** A body closer to one of its ancestors than the two radii merges into it, conserving mass, momentum and centre of mass. It then rides on it, and the window names it.
+  - Without merges such a body passed the centre at hundreds of km/s and was flung out.
+  - The Jupiter x100 preset now merges Io, Europa, Ganymede and Callisto within 7.1 h. In v2 Io ended 51.8 au away.
+  - Titan's sentence at x100 now names Iapetus (509,773 km after 20 days): Titan made 100 times heavier pulls Iapetus further than its own orbit changes.
+  - The sentence test uses Charon x10, because x100 makes Charon 12 times heavier than Pluto and the pair collides.
+
+| Check (core) | Result |
+|---|---|
+| Energy over 100 days (18 bodies) | 9.8e-14 |
+| Angular momentum over 100 days | 1.1e-12 |
+| Time reversal | 5.9 m |
+| Energy, 31 bodies, 10 days | 2.1e-15 |
+| Mars x100 | Phobos merges after 450 s, Deimos after 1920 s; momentum change 4.3e-14 |
+| Real masses | no merge in 100 days |

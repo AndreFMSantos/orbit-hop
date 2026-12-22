@@ -18,8 +18,12 @@ FetchContent_Declare(tinyexr GIT_REPOSITORY https://github.com/syoyo/tinyexr.git
 FetchContent_Declare(stb GIT_REPOSITORY https://github.com/nothings/stb.git GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799 SOURCE_SUBDIR ohop-no-cmake)
 FetchContent_MakeAvailable(doctest tinyexr stb)
 
-# --- Vulkan stack (all pinned; versions match the installed headers, VK_HEADER_VERSION 363) ---
-find_package(Vulkan REQUIRED)  # headers + loader (omarchy: vulkan-headers; Mac: LunarG SDK with MoltenVK)
+# --- Vulkan stack, all pinned to 1.4.363 ---
+# The headers come with the rest (v3 block 7): distributions ship older ones (Ubuntu 24.04: 1.3.275, which vk-bootstrap 1.4 does not build
+# against). Only the loader (libvulkan) comes from the system, at run time through volk; no Vulkan SDK or headers package is needed to build.
+FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.4.363)
+FetchContent_MakeAvailable(vulkan_headers)  # Vulkan::Headers, used by vk-bootstrap as it is
+set(VULKAN_HEADERS_INSTALL_DIR ${vulkan_headers_SOURCE_DIR})  # volk: these headers, not the system's
 find_program(GLSLC glslc HINTS $ENV{VULKAN_SDK}/bin REQUIRED)
 FetchContent_Declare(volk GIT_REPOSITORY https://github.com/zeux/volk.git GIT_TAG vulkan-sdk-1.4.363.0)
 FetchContent_Declare(vk_bootstrap GIT_REPOSITORY https://github.com/charles-lunarg/vk-bootstrap.git GIT_TAG v1.4.363)

@@ -21,5 +21,9 @@ shot jupiter            --body jupiter --date 2026-11-23 --dist 3 --fov 40 --sto
 shot mars-dust          --body mars --date 2026-11-23 --dist 1.5 --fov 50 --stops 3
 shot hop-cruise         --hop earth:jupiter --at 0.5 --fov 90
 shot hop-braking        --hop earth:jupiter --at 0.93 --fov 90 --stops 1
+# v3: the spacecraft models (metered like the window, so Voyager 1, 173 au out, is not black)
+shot iss-model          --date "2026-12-19 11:35" --craft iss --auto-exposure
+shot hubble-model       --date "2026-12-19 12:00" --craft hubble --auto-exposure
+shot voyager1-model     --date "2026-12-19 12:00" --craft voyager1 --auto-exposure
 rm -rf "$TMP"
 echo "gallery in $OUT"

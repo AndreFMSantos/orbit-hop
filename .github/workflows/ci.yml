@@ -1,0 +1,23 @@
+# Builds orbit-hop on a clean Ubuntu, runs the physics tests that need no data and a GPU smoke test on Mesa's lavapipe (Vulkan on the CPU),
+# with the Khronos validation layers on. The full GPU selftest needs the data (code/tools/fetch_data.sh, about 500 MB) and a real GPU: run it locally.
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the build dependencies, lavapipe and the validation layers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake make gcc g++ git pkg-config glslc libvulkan1 vulkan-tools \
+            vulkan-validationlayers mesa-vulkan-drivers libwayland-dev libxkbcommon-dev wayland-protocols libx11-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev curl
+      - name: Build and test (no data, lavapipe)
+        run: code/tools/ci.sh

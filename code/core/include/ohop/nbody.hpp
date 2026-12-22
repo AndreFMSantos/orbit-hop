@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <utility>
 #include <vector>
 
 #include "bodies.hpp"
@@ -15,6 +16,10 @@
 namespace ohop::nbody {
 
 struct State { std::vector<Vec3> r, v; };
+
+// A body that fell into another (v3): with point masses it would pass through the planet's centre at hundreds of km/s, a pass no fixed step resolves, and
+// be flung out of the solar system. Instead it merges with what it hit (mass and momentum conserved) and leaves the run.
+struct Merge { int body = -1, into = -1; time::Epoch t; };
 
 // Oblateness of a planet (J2, equatorial radius, spin axis in ICRF) acting on its moons: it dominates the motion of Io, Ganymede, Titan, ... which
 // a point-mass model gets wrong by an orbit per year. The axis is fixed at its J2000 direction (precession is slower than the effect matters).
@@ -40,7 +45,10 @@ inline std::vector<Oblate> default_oblateness() {
 class System {
  public:
   // masses as GM (m^3/s^2) per catalogue body; initial barycentric states from `init`
-  System(std::vector<double> gm, State init, const time::Epoch& t0, std::vector<Oblate> oblate = {}) : gm_(std::move(gm)), s_(std::move(init)), t_(t0), oblate_(std::move(oblate)) {}
+  System(std::vector<double> gm, State init, const time::Epoch& t0, std::vector<Oblate> oblate = {}) : gm_(std::move(gm)), s_(std::move(init)), t_(t0), oblate_(std::move(oblate)) {
+    active_.assign(gm_.size(), 1);
+    refresh_lists_();
+  }
 
   static System from_catalogue(const time::Epoch& t, const std::vector<double>& mass_scale = {}) {
     const auto& cat = bodies::catalogue();
@@ -51,36 +59,44 @@ class System {
       const kepler::State k = bodies::state(int(i), t);
       s.r.push_back(k.r); s.v.push_back(k.v);
     }
-    return System(std::move(gm), std::move(s), t, default_oblateness());
+    System sys(std::move(gm), std::move(s), t, default_oblateness());
+    // a moon with no position at t (the v3 small moons without moons.obe) would sit at its planet's centre: it takes no part, it only drifts
+    for (size_t i = 0; i < cat.size(); ++i) sys.active_[i] = bodies::exists(int(i), t) ? 1 : 0;
+    sys.radius_.assign(cat.size(), 0.0);
+    for (size_t i = 0; i < cat.size(); ++i) sys.radius_[i] = bodies::bounding_radius(int(i));
+    sys.refresh_lists_();
+    sys.apply_glue_();  // an absent moon starts on its planet (bodies::state gave it the planet's mean-element place, not the ephemeris one)
+    return sys;
   }
+  bool active(size_t i) const { return active_[i] != 0; }
 
   const time::Epoch& time() const { return t_; }
   const State& state() const { return s_; }
   const std::vector<double>& gm() const { return gm_; }
 
+  // Pairwise point-mass gravity over the interacting pairs (pairs_), then the J2 term of each oblate planet on its own moons (j2_pairs_). Both lists
+  // are built once (refresh_lists_): with 31 bodies at 1 month/s this runs ~4400 times per 60 Hz frame, and the square root and division of each pair
+  // are nearly all of the cost.
   void accel(const std::vector<Vec3>& r, std::vector<Vec3>& a) const {
-    const size_t n = r.size();
-    a.assign(n, Vec3{0, 0, 0});
-    for (size_t i = 0; i < n; ++i)
-      for (size_t j = i + 1; j < n; ++j) {
-        const Vec3 d = r[j] - r[i];
-        const double d2 = dot(d, d), inv = 1.0 / (d2 * std::sqrt(d2));
-        a[i] = a[i] + (gm_[j] * inv) * d;
-        a[j] = a[j] - (gm_[i] * inv) * d;
-      }
-    const auto& cat = bodies::catalogue();
-    for (const Oblate& o : oblate_) {
-      if (o.body < 0 || size_t(o.body) >= n) continue;
-      for (size_t m = 0; m < n; ++m) {
-        if (cat[m].parent != o.body) continue;                      // only the planet's own moons feel the quadrupole
-        const Vec3 d = r[m] - r[size_t(o.body)];
-        const double rr = norm(d), s = dot(d, o.axis) / rr;
-        const Vec3 uhat = (1.0 / rr) * d;
-        const double k = -1.5 * o.j2 * gm_[size_t(o.body)] * o.radius * o.radius / (rr * rr * rr * rr);
-        const Vec3 f = k * ((1.0 - 5.0 * s * s) * uhat + (2.0 * s) * o.axis);
-        a[m] = a[m] + f;
-        a[size_t(o.body)] = a[size_t(o.body)] - (gm_[m] / gm_[size_t(o.body)]) * f;
-      }
+    a.assign(r.size(), Vec3{0, 0, 0});
+    for (const auto& [ii, jj] : pairs_) {
+      const size_t i = size_t(ii), j = size_t(jj);
+      const double dx = r[j].x - r[i].x, dy = r[j].y - r[i].y, dz = r[j].z - r[i].z;
+      const double d2 = dx * dx + dy * dy + dz * dz, inv = 1.0 / (d2 * std::sqrt(d2));
+      const double fi = gm_[j] * inv, fj = gm_[i] * inv;
+      a[i].x += fi * dx; a[i].y += fi * dy; a[i].z += fi * dz;
+      a[j].x -= fj * dx; a[j].y -= fj * dy; a[j].z -= fj * dz;
+    }
+    for (const auto& [mo, k] : j2_pairs_) {  // only the planet's own moons feel the quadrupole
+      const Oblate& o = oblate_[size_t(k)];
+      const size_t pl = size_t(o.body), mm = size_t(mo);
+      const Vec3 d = r[mm] - r[pl];
+      const double rr = norm(d), s = dot(d, o.axis) / rr;
+      const Vec3 uhat = (1.0 / rr) * d;
+      const double kk = -1.5 * o.j2 * gm_[pl] * o.radius * o.radius / (rr * rr * rr * rr);
+      const Vec3 f = kk * ((1.0 - 5.0 * s * s) * uhat + (2.0 * s) * o.axis);
+      a[mm] = a[mm] + f;
+      a[pl] = a[pl] - (gm_[mm] / gm_[pl]) * f;
     }
   }
 
@@ -103,21 +119,20 @@ class System {
     if (rem == 0) return;
     const int n = std::max(1, int(std::ceil(std::abs(rem) / max_dt)));
     const double dt = rem / n;
-    for (int i = 0; i < n; ++i) step(dt);
+    for (int i = 0; i < n; ++i) { step(dt); if (!contacts_.empty()) contacts(); }
   }
+  const std::vector<Merge>& merges() const { return merges_; }
 
   double energy() const {
     double e = 0;
     const size_t n = gm_.size();
-    for (size_t i = 0; i < n; ++i) {
-      e += 0.5 * gm_[i] * dot(s_.v[i], s_.v[i]);
-      for (size_t j = i + 1; j < n; ++j) e -= gm_[i] * gm_[j] / norm(s_.r[i] - s_.r[j]);
-    }
+    for (size_t i = 0; i < n; ++i) if (active_[i]) e += 0.5 * gm_[i] * dot(s_.v[i], s_.v[i]);
+    for (const auto& [i, j] : pairs_) e -= gm_[size_t(i)] * gm_[size_t(j)] / norm(s_.r[size_t(i)] - s_.r[size_t(j)]);
     const auto& cat = bodies::catalogue();
     for (const Oblate& o : oblate_) {
       if (o.body < 0 || size_t(o.body) >= n) continue;
       for (size_t m = 0; m < n; ++m) {
-        if (cat[m].parent != o.body) continue;
+        if (cat[m].parent != o.body || !active_[m]) continue;
         const Vec3 d = s_.r[m] - s_.r[size_t(o.body)];
         const double rr = norm(d), s = dot(d, o.axis) / rr;
         e += gm_[m] * gm_[size_t(o.body)] * o.j2 * o.radius * o.radius * 0.5 * (3 * s * s - 1) / (rr * rr * rr);  // J2 potential energy
@@ -127,17 +142,84 @@ class System {
   }
   Vec3 angular_momentum() const {
     Vec3 L{0, 0, 0};
-    for (size_t i = 0; i < gm_.size(); ++i) L = L + gm_[i] * cross(s_.r[i], s_.v[i]);
+    for (size_t i = 0; i < gm_.size(); ++i) if (active_[i]) L = L + gm_[i] * cross(s_.r[i], s_.v[i]);
     return L;
   }
 
  private:
-  void drift(double h) { for (size_t i = 0; i < s_.r.size(); ++i) s_.r[i] = s_.r[i] + h * s_.v[i]; }
+  void drift(double h) {
+    for (size_t i = 0; i < s_.r.size(); ++i) s_.r[i] = s_.r[i] + h * s_.v[i];
+    apply_glue_();
+  }
+  void apply_glue_() { for (const auto& [b, host] : glue_) { s_.r[size_t(b)] = s_.r[size_t(host)]; s_.v[size_t(b)] = s_.v[size_t(host)]; } }
+  // after a step: a body inside one of its ancestors (closer than the two radii) merges into it, momentum and centre of mass conserved
+  void contacts() {
+    bool changed = false;
+    for (const auto& [b, a] : contacts_) {
+      const size_t i = size_t(b), j = size_t(a);
+      if (!active_[i] || !active_[j]) continue;
+      const Vec3 d = s_.r[i] - s_.r[j];
+      const double lim = radius_[i] + radius_[j];
+      if (dot(d, d) >= lim * lim) continue;
+      const double g = gm_[i] + gm_[j];
+      s_.r[j] = (1.0 / g) * (gm_[i] * s_.r[i] + gm_[j] * s_.r[j]);
+      s_.v[j] = (1.0 / g) * (gm_[i] * s_.v[i] + gm_[j] * s_.v[j]);
+      gm_[j] = g;
+      active_[i] = 0;
+      s_.r[i] = s_.r[j]; s_.v[i] = s_.v[j];
+      merges_.push_back({b, a, t_});
+      changed = true;
+    }
+    if (changed) refresh_lists_();
+  }
   std::vector<double> gm_;
   State s_;
   time::Epoch t_;
   std::vector<Oblate> oblate_;
   std::vector<Vec3> a_;
+  std::vector<char> active_;
+  std::vector<double> radius_;                    // per body, for contacts (empty: no contact test, as for hand-made systems)
+  std::vector<std::pair<int, int>> contacts_;     // (body, one of its ancestors), both taking part: a moon and its planet or the Sun, a planet and the Sun
+  std::vector<std::pair<int, int>> glue_;         // (body that does not take part, the body it rides on): kept on it, so it never drifts off unseen
+  std::vector<Merge> merges_;
+  std::vector<std::pair<int, int>> pairs_;        // (i, j), i < j: the pairs of bodies that take part and attract each other
+  std::vector<std::pair<int, int>> j2_pairs_;     // (moon, index in oblate_) for every live moon of a live oblate planet
+  // v3: the moons of two different planets do not attract each other. The largest such pull is Ganymede's on the Moon, ~2e-11 m/s^2, and what it changes
+  // relative to the Earth is a thousand times less: nothing the app can show, while those pairs were 172 of the 465 (37 % of the cost). Leaving whole
+  // pair terms out keeps an exact Hamiltonian (energy() leaves them out too), so the run still conserves energy, momentum and angular momentum.
+  void refresh_lists_() {
+    pairs_.clear(); j2_pairs_.clear(); contacts_.clear(); glue_.clear();
+    const auto& cat = bodies::catalogue();
+    for (size_t i = 0; i < gm_.size() && i < cat.size(); ++i) {
+      if (!active_[i]) {
+        int host = cat[i].parent;
+        for (const Merge& m : merges_) if (m.body == int(i)) host = m.into;
+        while (host >= 0 && !active_[size_t(host)]) {  // what it rode on may itself have fallen in: follow it down
+          int next = cat[size_t(host)].parent;
+          for (const Merge& m : merges_) if (m.body == host) next = m.into;
+          host = next;
+        }
+        if (host >= 0) glue_.push_back({int(i), host});
+        continue;
+      }
+      if (radius_.empty()) continue;
+      for (int a = cat[i].parent; a >= 0; a = cat[size_t(a)].parent)
+        if (active_[size_t(a)]) contacts_.push_back({int(i), a});
+    }
+    auto host = [&](size_t i) { return i < cat.size() && cat[i].parent > 0 ? cat[i].parent : -1; };  // the planet of a moon, -1 for the Sun and planets
+    for (size_t i = 0; i < gm_.size(); ++i)
+      for (size_t j = i + 1; j < gm_.size(); ++j) {
+        if (!active_[i] || !active_[j]) continue;
+        if (host(i) > 0 && host(j) > 0 && host(i) != host(j)) continue;
+        pairs_.push_back({int(i), int(j)});
+      }
+    for (size_t k = 0; k < oblate_.size(); ++k) {
+      const Oblate& o = oblate_[k];
+      if (o.body < 0 || size_t(o.body) >= gm_.size() || !active_[size_t(o.body)]) continue;
+      for (size_t mo = 0; mo < gm_.size() && mo < cat.size(); ++mo)
+        if (cat[mo].parent == o.body && active_[mo]) j2_pairs_.push_back({int(mo), int(k)});
+    }
+  }
 };
 
 // A run that follows a clock and keeps a short history, so the light-time solver can ask for positions a few hours in the past (cubic Hermite

@@ -14,6 +14,8 @@ struct WindowOptions {
   bool sky = true;
   bool textures = true;
   bool watch_shaders = false;  // recompile and reload shaders when their sources change (needs the build-time glslc and source paths)
+  bool hdr10 = false;       // HDR10 output (A2B10G10R10 in ST 2084) when the display offers it; SDR otherwise
+  float hdr_peak = 1000;    // the display's peak luminance, nits (the highlight shoulder tends to it)
   bool mailbox = false;    // present mode MAILBOX instead of FIFO (needed when the compositor shows no frames, e.g. a locked screen)
   std::string ui_open;     // for --window-shot: "advanced", "travel", "hint" (just the first-start line), "hop" (a hop under way), "hop-help" (the same with its explanation), "whatif" (the card), "whatif-run" (Jupiter x100 running), "whatif-sun" (Sun x0.5 running), "whatif-io" (Io x100 running, Moons view)
   int force_w = 0, force_h = 0;  // > 0: render at exactly this size whatever the compositor makes of the window (layout checks at 1280x720, 2560x1440, 800x1200)

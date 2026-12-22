@@ -44,6 +44,11 @@ Context::Context(const ContextOptions& opt) {
     const char** ext = glfwGetRequiredInstanceExtensions(&n);
     must(ext != nullptr, "glfw", "no Vulkan surface extensions (is Vulkan available to GLFW?)");
     for (uint32_t i = 0; i < n; ++i) ib.enable_extension(ext[i]);
+    // HDR10 swapchains: only offered by the surface when this instance extension is on (SDR is unchanged by it)
+    if (auto si = vkb::SystemInfo::get_system_info(); si && si->is_extension_available(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
+      ib.enable_extension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+      swapchain_colorspace = true;
+    }
   }
   auto inst = ib.build();
   must(bool(inst), "instance", inst ? "" : inst.error().message());
@@ -79,6 +84,7 @@ Context::Context(const ContextOptions& opt) {
   must(bool(pd), "physical device", pd ? "" : pd.error().message());
   phys = pd->physical_device;
   props = pd->properties;
+  if (surface) hdr_metadata = pd->enable_extension_if_present(VK_EXT_HDR_METADATA_EXTENSION_NAME);
 
   vkb::DeviceBuilder db(*pd);
   auto dev = db.build();

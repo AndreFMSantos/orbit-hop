@@ -14,7 +14,11 @@ constexpr double kYear = 365.25 * 86400.0;
 }  // namespace
 
 TEST_CASE("catalogue has the expected bodies and lookup is case-insensitive") {
-  CHECK(bodies::catalogue().size() == 18);
+  CHECK(bodies::catalogue().size() == 31);
+  // v3 small moons and their planets
+  for (const char* m : {"phobos", "deimos"}) CHECK(bodies::catalogue()[size_t(bodies::find(m))].parent == bodies::find("mars"));
+  for (const char* m : {"mimas", "enceladus", "tethys", "dione", "rhea", "iapetus"}) CHECK(bodies::catalogue()[size_t(bodies::find(m))].parent == bodies::find("saturn"));
+  for (const char* m : {"miranda", "ariel", "umbriel", "titania", "oberon"}) CHECK(bodies::catalogue()[size_t(bodies::find(m))].parent == bodies::find("uranus"));
   CHECK(bodies::find("Earth") == bodies::find("earth"));
   CHECK(bodies::find("neptune") >= 0);
   CHECK(bodies::find("nonexistent") == -1);
@@ -86,4 +90,21 @@ TEST_CASE("frame: orbits are expressed in ICRF, so the ecliptic pole is tilted b
   const Vec3 n = normalize(cross(s.r, s.v));
   const double eps = 84381.448 / 3600.0 * M_PI / 180.0;
   CHECK(std::acos(dot(n, {0, -std::sin(eps), std::cos(eps)})) < 2e-3);  // Earth's own inclination to the J2000 ecliptic is ~1e-4 rad plus EM-barycentre effects
+}
+
+TEST_CASE("Phobos and Deimos are triaxial ellipsoids whose volume is that of the mean-radius sphere; everything else is a sphere") {
+  for (size_t i = 0; i < bodies::catalogue().size(); ++i) {
+    const auto& b = bodies::catalogue()[i];
+    const Vec3 r = bodies::triaxial_radii(int(i));
+    if (b.name == "phobos" || b.name == "deimos") {
+      CHECK(r.x > r.y);
+      CHECK(r.y > r.z);
+      CHECK(std::cbrt(r.x * r.y * r.z) == doctest::Approx(b.radius).epsilon(1e-4));
+    } else {
+      CHECK(r.x == 0.0);
+    }
+    CHECK(b.gm > 0);
+    CHECK(b.radius > 0);
+    if (b.parent >= 0) CHECK(b.albedo > 0);
+  }
 }

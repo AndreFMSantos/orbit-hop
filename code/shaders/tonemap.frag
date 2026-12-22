@@ -1,9 +1,12 @@
 #version 450
 // HDR (linear, scene-referred) -> display. LDR default: exposure, C1-continuous highlight roll-off above 0.65, then sRGB OETF.
 // Optional (aesthetic, off by default): bloom = a share of a wide blur of the image (coarse mip levels), glare as in a camera or the eye.
-// HDR10 mode: BT.709 -> BT.2020 primaries, value 1.0 (after exposure) = paper white nits, SMPTE ST 2084 (PQ) encoding, for a 16-bit target.
+// HDR10 mode (1, video): BT.709 -> BT.2020 primaries, value 1.0 (after exposure) = paper white nits, SMPTE ST 2084 (PQ) encoding, for a 16-bit target.
+// HDR window mode (2): the same, then a shoulder to the display peak (identity below 0.75 peak) and the UI composited in linear light at its own white,
+// for the A2B10G10R10 swapchain in HDR10_ST2084. CPU reference: core/include/ohop/pq.hpp (window_encode).
 layout(binding = 0) uniform sampler2D hdr;
-layout(push_constant) uniform PC { float exposure; float bloom; float mode; float paper_white; } pc;
+layout(binding = 1) uniform sampler2D ui;  // mode 2: the UI as ImGui left it (RGBA8 UNORM, sRGB-encoded, premultiplied); otherwise one transparent texel
+layout(push_constant) uniform PC { float exposure; float bloom; float mode; float paper_white; float peak; float ui_white; float pad0; float pad1; } pc;
 layout(location = 0) out vec4 outColor;
 
 vec3 highlight_rolloff(vec3 c) {
@@ -18,6 +21,18 @@ vec3 highlight_rolloff(vec3 c) {
 vec3 srgb(vec3 c) {
   c = clamp(c, 0.0, 1.0);
   return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+
+float shoulder(float n, float peak) {  // identity up to 0.75 peak, then C1 towards the peak
+  const float k = 0.75 * peak, span = peak - k;
+  if (n <= k) return n;
+  const float t = n - k;
+  return k + span * t / (span + t);
+}
+
+vec3 srgb_to_linear(vec3 e) {
+  e = clamp(e, 0.0, 1.0);
+  return mix(e / 12.92, pow((e + 0.055) / 1.055, vec3(2.4)), step(0.04045, e));
 }
 
 vec3 pq(vec3 nits) {  // SMPTE ST 2084 inverse EOTF
@@ -41,8 +56,14 @@ void main() {
     c = mix(c, b / wsum, pc.bloom);
   }
   c *= pc.exposure;
-  if (pc.mode > 0.5) {
-    const mat3 to2020 = mat3(0.6274, 0.0691, 0.0164,  0.3293, 0.9195, 0.0880,  0.0433, 0.0114, 0.8956);  // columns of the BT.709 -> BT.2020 matrix
+  const mat3 to2020 = mat3(0.6274, 0.0691, 0.0164,  0.3293, 0.9195, 0.0880,  0.0433, 0.0114, 0.8956);  // columns of the BT.709 -> BT.2020 matrix
+  if (pc.mode > 1.5) {
+    vec3 n = to2020 * max(c, 0.0) * pc.paper_white;
+    n = vec3(shoulder(n.r, pc.peak), shoulder(n.g, pc.peak), shoulder(n.b, pc.peak));
+    const vec4 u = texelFetch(ui, ivec2(gl_FragCoord.xy), 0);
+    if (u.a > 0.0) n = u.a * (to2020 * (srgb_to_linear(u.rgb / u.a) * pc.ui_white)) + (1.0 - u.a) * n;
+    outColor = vec4(pq(n), 1.0);
+  } else if (pc.mode > 0.5) {
     outColor = vec4(pq(to2020 * max(c, 0.0) * pc.paper_white), 1.0);
   } else {
     outColor = vec4(srgb(highlight_rolloff(c)), 1.0);

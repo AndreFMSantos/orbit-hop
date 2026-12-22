@@ -1,8 +1,11 @@
 #include "ohop/blackbody_colour.hpp"
+#include "ohop/bodies.hpp"
 #include "ohop/half.hpp"
 #include "renderer.hpp"
 
 #include <cstdio>
+#include <future>
+#include <stdexcept>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -90,8 +93,9 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
   };
   scene_dsl_ = dsl({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER});
-  tone_dsl_ = dsl({VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER});
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,  // 9, 10: atmosphere LUTs
+                    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER});  // 11: the spacecraft models
+  tone_dsl_ = dsl({VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER});  // the HDR image, the UI image (HDR window)
 
   VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   pl.setLayoutCount = 1;
@@ -106,6 +110,7 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
   scene_pipe_ = make_pipeline(vert_, scene_frag_, scene_pl_, kHdrFormat);
   tone_pipe_ = make_pipeline(vert_, tone_frag_, tone_pl_, kLdrFormat);
   tone_pipe16_ = make_pipeline(vert_, tone_frag_, tone_pl_, kHdr10Format);
+  tone_pipe10_ = make_pipeline(vert_, tone_frag_, tone_pl_, kHdr10WindowFormat);
 
   VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
   si.magFilter = si.minFilter = VK_FILTER_LINEAR;          // the tone-map reads texel (texelFetch) for the image and filtered mips for the bloom
@@ -114,7 +119,7 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
   si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   VK_CHECK(vkCreateSampler(c_.device, &si, nullptr, &sampler_));
 
-  const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSlots}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 9 * kSlots}};
+  const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * kSlots}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 13 * kSlots}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dp.maxSets = 2 * kSlots;
   dp.poolSizeCount = 2;
@@ -122,7 +127,8 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
   VK_CHECK(vkCreateDescriptorPool(c_.device, &dp, nullptr, &pool_));
 
   for (int i = 0; i < kSlots; ++i) {
-    ubo_[i] = create_buffer(c_, sizeof(SceneParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, BufferKind::Upload);
+    ubo_[i] = create_buffer(c_, kSceneBlockBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, BufferKind::Upload);
+    craft_ubo_[i] = create_buffer(c_, sizeof(CraftBlock), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, BufferKind::Upload);
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = pool_;
     ai.descriptorSetCount = 1;
@@ -130,13 +136,16 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
     VK_CHECK(vkAllocateDescriptorSets(c_.device, &ai, &scene_set_[i]));
     ai.pSetLayouts = &tone_dsl_;
     VK_CHECK(vkAllocateDescriptorSets(c_.device, &ai, &tone_set_[i]));
-    const VkDescriptorBufferInfo bi{ubo_[i].buffer, 0, sizeof(SceneParams)};
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = scene_set_[i];
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    w.pBufferInfo = &bi;
-    vkUpdateDescriptorSets(c_.device, 1, &w, 0, nullptr);
+    const VkDescriptorBufferInfo bi{ubo_[i].buffer, 0, kSceneBlockBytes}, bc{craft_ubo_[i].buffer, 0, sizeof(CraftBlock)};
+    VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (int k = 0; k < 2; ++k) {
+      w[k].dstSet = scene_set_[i];
+      w[k].dstBinding = k == 0 ? 0 : 11;
+      w[k].descriptorCount = 1;
+      w[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      w[k].pBufferInfo = k == 0 ? &bi : &bc;
+    }
+    vkUpdateDescriptorSets(c_.device, 2, w, 0, nullptr);
   }
 
   VkSamplerCreateInfo ski{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -206,6 +215,32 @@ Renderer::Renderer(Context& c, std::string shader_dir) : c_(c), dir_(std::move(s
     bind_view(3, dop_.view, dop_sampler_);
   }
 
+  // atmosphere LUTs (core/include/ohop/atmosphere.hpp, Hillaire 2020): one layer per body with an atmosphere, built on the CPU in parallel (~0.1 s)
+  {
+    const int n = int(atmosphere::kLutBodies.size());
+    atm_trans_ = create_sky_array(c_, atmosphere::kTransW, atmosphere::kTransH, uint32_t(n));
+    atm_ms_ = create_sky_array(c_, atmosphere::kMsN, atmosphere::kMsN, uint32_t(n));
+    std::vector<std::future<atmosphere::Luts>> jobs;
+    for (const std::string_view name : atmosphere::kLutBodies)
+      jobs.push_back(std::async(std::launch::async, [name] { return atmosphere::make_luts(atmosphere::for_body(name), bodies::catalogue()[size_t(bodies::find(name))].radius); }));
+    for (int i = 0; i < n; ++i) upload_atmosphere(i, jobs[size_t(i)].get());
+    bind_view(9, atm_trans_.view, dop_sampler_);  // linear, clamped, level 0
+    bind_view(10, atm_ms_.view, dop_sampler_);
+  }
+
+  // one transparent texel for the tone-map's UI binding when there is no UI image (SDR, video, headless)
+  {
+    ui_stub_ = create_image(c_, {1, 1}, kLdrFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    c_.submit_now([&](VkCommandBuffer cmd) {
+      transition(cmd, ui_stub_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      const VkClearColorValue zero{};
+      const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      vkCmdClearColorImage(cmd, ui_stub_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
+      transition(cmd, ui_stub_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    });
+    bind_ui(VK_NULL_HANDLE);
+  }
+
   VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
   qi.queryCount = 3 * kSlots;
@@ -227,7 +262,7 @@ void Renderer::bind_view(uint32_t binding, VkImageView v, VkSampler s) {
 
 bool Renderer::reload_shaders() {
   VkShaderModule v = VK_NULL_HANDLE, sf = VK_NULL_HANDLE, tf = VK_NULL_HANDLE;
-  VkPipeline sp = VK_NULL_HANDLE, tp = VK_NULL_HANDLE, tp16 = VK_NULL_HANDLE;
+  VkPipeline sp = VK_NULL_HANDLE, tp = VK_NULL_HANDLE, tp16 = VK_NULL_HANDLE, tp10 = VK_NULL_HANDLE;
   try {
     vkDeviceWaitIdle(c_.device);
     v = load_module("fullscreen.vert");
@@ -236,21 +271,24 @@ bool Renderer::reload_shaders() {
     sp = make_pipeline(v, sf, scene_pl_, kHdrFormat);
     tp = make_pipeline(v, tf, tone_pl_, kLdrFormat);
     tp16 = make_pipeline(v, tf, tone_pl_, kHdr10Format);
+    tp10 = make_pipeline(v, tf, tone_pl_, kHdr10WindowFormat);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "shader reload failed: %s\n", e.what());
     if (sp) vkDestroyPipeline(c_.device, sp, nullptr);
     if (tp) vkDestroyPipeline(c_.device, tp, nullptr);
     if (tp16) vkDestroyPipeline(c_.device, tp16, nullptr);
+    if (tp10) vkDestroyPipeline(c_.device, tp10, nullptr);
     for (VkShaderModule m : {v, sf, tf}) if (m) vkDestroyShaderModule(c_.device, m, nullptr);
     return false;
   }
   vkDestroyPipeline(c_.device, scene_pipe_, nullptr);
   vkDestroyPipeline(c_.device, tone_pipe_, nullptr);
   vkDestroyPipeline(c_.device, tone_pipe16_, nullptr);
+  vkDestroyPipeline(c_.device, tone_pipe10_, nullptr);
   vkDestroyShaderModule(c_.device, vert_, nullptr);
   vkDestroyShaderModule(c_.device, scene_frag_, nullptr);
   vkDestroyShaderModule(c_.device, tone_frag_, nullptr);
-  vert_ = v; scene_frag_ = sf; tone_frag_ = tf; scene_pipe_ = sp; tone_pipe_ = tp; tone_pipe16_ = tp16;
+  vert_ = v; scene_frag_ = sf; tone_frag_ = tf; scene_pipe_ = sp; tone_pipe_ = tp; tone_pipe16_ = tp16; tone_pipe10_ = tp10;
   return true;
 }
 
@@ -358,6 +396,24 @@ void Renderer::set_extra_srgb(int which, const surface::SrgbMap* map) {
   slot = t;
 }
 
+void Renderer::upload_atmosphere(int layer, const atmosphere::Luts& l) {
+  auto put = [&](SkyArray& a, const std::vector<float>& src, int w, int h) {
+    sky::Skymap m;
+    m.w = w; m.h = h;
+    m.rgb.resize(size_t(w) * h * 3);
+    for (size_t i = 0; i < size_t(w) * h; ++i)
+      for (int c = 0; c < 3; ++c) m.rgb[3 * i + size_t(c)] = float_to_half(src[4 * i + size_t(c)]);
+    if (!fill_sky_layer(c_, a, uint32_t(layer), m)) throw std::runtime_error("atmosphere LUT: wrong size");
+  };
+  put(atm_trans_, l.trans, atmosphere::kTransW, atmosphere::kTransH);
+  put(atm_ms_, l.ms, atmosphere::kMsN, atmosphere::kMsN);
+}
+
+void Renderer::set_atmosphere(int layer, const atmosphere::Params& p, double radius) {
+  vkDeviceWaitIdle(c_.device);
+  upload_atmosphere(layer, atmosphere::make_luts(p, radius));
+}
+
 bool Renderer::set_body_texture(int layer, const sky::Skymap& map) {
   if (layer < 0) return false;
   vkDeviceWaitIdle(c_.device);
@@ -376,21 +432,26 @@ Renderer::~Renderer() {
   destroy_sky_array(c_, surf_tiles_);
   destroy_sky_array(c_, night_tiles_);
   destroy_sky_array(c_, surf_tiles_stub_);
+  destroy_sky_array(c_, atm_trans_);
+  destroy_sky_array(c_, atm_ms_);
   destroy_sky_texture(c_, sky_);
   destroy_sky_texture(c_, surf_);
   destroy_sky_texture(c_, clouds_);
   destroy_sky_texture(c_, night_);
   destroy_image(c_, dop_);
+  destroy_image(c_, ui_stub_);
   vkDestroySampler(c_.device, dop_sampler_, nullptr);
   vkDestroySampler(c_.device, tile_sampler_, nullptr);
   vkDestroySampler(c_.device, sky_sampler_, nullptr);
   vkDestroyQueryPool(c_.device, queries_, nullptr);
   for (auto& b : ubo_) destroy_buffer(c_, b);
+  for (auto& b : craft_ubo_) destroy_buffer(c_, b);
   vkDestroyDescriptorPool(c_.device, pool_, nullptr);
   vkDestroySampler(c_.device, sampler_, nullptr);
   vkDestroyPipeline(c_.device, scene_pipe_, nullptr);
   vkDestroyPipeline(c_.device, tone_pipe_, nullptr);
   vkDestroyPipeline(c_.device, tone_pipe16_, nullptr);
+  vkDestroyPipeline(c_.device, tone_pipe10_, nullptr);
   vkDestroyPipelineLayout(c_.device, scene_pl_, nullptr);
   vkDestroyPipelineLayout(c_.device, tone_pl_, nullptr);
   vkDestroyDescriptorSetLayout(c_.device, scene_dsl_, nullptr);
@@ -405,6 +466,19 @@ void Renderer::bind_hdr(VkImageView hdr_view) {
     const VkDescriptorImageInfo ii{sampler_, hdr_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = tone_set_[i];
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(c_.device, 1, &w, 0, nullptr);
+  }
+}
+
+void Renderer::bind_ui(VkImageView ui_view) {
+  for (int i = 0; i < kSlots; ++i) {
+    const VkDescriptorImageInfo ii{sampler_, ui_view ? ui_view : ui_stub_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = tone_set_[i];
+    w.dstBinding = 1;
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo = &ii;
@@ -432,8 +506,10 @@ static void begin_pass(VkCommandBuffer cmd, VkImageView view, VkExtent2D ext) {
 }
 
 void Renderer::record(VkCommandBuffer cmd, int slot, const SceneParams& p, const PostParams& post, const Image& hdr, VkImage ldr_image, VkImageView ldr_view, VkFormat ldr_format) {
-  std::memcpy(ubo_[slot].mapped, &p, sizeof p);
-  vmaFlushAllocation(c_.vma, ubo_[slot].alloc, 0, sizeof p);
+  std::memcpy(ubo_[slot].mapped, &p, kSceneBlockBytes);
+  vmaFlushAllocation(c_.vma, ubo_[slot].alloc, 0, kSceneBlockBytes);
+  std::memcpy(craft_ubo_[slot].mapped, &p.craft, sizeof p.craft);
+  vmaFlushAllocation(c_.vma, craft_ubo_[slot].alloc, 0, sizeof p.craft);
   const VkExtent2D ext = hdr.extent;
   const uint32_t q0 = uint32_t(3 * slot);
 
@@ -471,7 +547,7 @@ void Renderer::record(VkCommandBuffer cmd, int slot, const SceneParams& p, const
 
   transition(cmd, ldr_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   begin_pass(cmd, ldr_view, ext);
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ldr_format == kHdr10Format ? tone_pipe16_ : tone_pipe_);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ldr_format == kHdr10Format ? tone_pipe16_ : ldr_format == kHdr10WindowFormat ? tone_pipe10_ : tone_pipe_);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tone_pl_, 0, 1, &tone_set_[slot], 0, nullptr);
   vkCmdPushConstants(cmd, tone_pl_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof post, &post);
   vkCmdDraw(cmd, 3, 1, 0, 0);

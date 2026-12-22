@@ -93,6 +93,7 @@ void test_session_silhouette(gfx::Offscreen& off) {
     sc.params.bodies[0] = sc.params.bodies[size_t(s.body)];
     sc.params.bodies[0].phys[2] = 1.0f;
     sc.params.motion2[3] = 1.0f;
+    sc.params.cull[0] = 0;  // the array was rewritten by hand: draw bodies[0] itself, not the session's culled list
     sc.params.skyp[1] = 0;
     const gfx::Shot shot = off.render(sc.params, 1.0f, W, H);
     size_t area = 0;
@@ -174,7 +175,7 @@ void test_sky(gfx::Offscreen& off) {
   std::string err;
   const auto t0 = std::chrono::steady_clock::now();
   if (!sky::load_exr_half(path, map, &err)) {
-    std::printf("SKIP sky map                     %s (run black-hole-sim tools/fetch_sky.sh, or set OHOP_DATA)\n", err.c_str());
+    std::printf("SKIP sky map                     %s (run code/tools/fetch_data.sh, or set OHOP_DATA)\n", err.c_str());
     return;
   }
   const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -517,6 +518,7 @@ void test_orbit_lines() {
       };
       for (int i = 1; i < int(cat.size()); ++i) {
         const int par = cat[size_t(i)].parent;
+        if (!s.shown(i)) continue;  // v3: no line for a body that is not drawn (Io falls into Jupiter x5 and merges with it; a moon outside moons.obe)
         if (par == s.body || (par == 0 && s.body != i) || (par == 0 && i == s.body)) {
           if (par == s.body && i == s.body) continue;
           check_conic(i, par, false);
@@ -696,7 +698,7 @@ void test_eclipse_gpu(gfx::Offscreen& off) {
 
 // ---- atmosphere, HDR10, bloom, limb darkening ---------------------------------------------------------------------------------------------------
 void test_atmosphere_gpu(gfx::Offscreen& off) {
-  const double R = 6.371e6, D = 4.0 * R, fov = 40 * M_PI / 180;
+  const double R = bodies::catalogue()[size_t(bodies::find("earth"))].radius, D = 4.0 * R, fov = 40 * M_PI / 180;  // the radius the renderer's LUTs are built for
   const int W = 1280, H = 720;
   const Vec3 pos{D, 0, 0};
   const cam::Basis b = cam::look_at(pos, {0, 0, 0}, {0, 0, 1});
@@ -711,6 +713,8 @@ void test_atmosphere_gpu(gfx::Offscreen& off) {
   put(p.bodies[0].obs, c, 1.0);
   p.bodies[0].atm0[0] = float(ap.H_rayleigh); p.bodies[0].atm0[1] = float(ap.H_mie); p.bodies[0].atm0[2] = float(ap.top); p.bodies[0].atm0[3] = float(ap.g);
   put(p.bodies[0].atm1, ap.beta_rayleigh); put(p.bodies[0].atm2, ap.beta_mie); put(p.bodies[0].atm3, ap.beta_abs);
+  put(p.bodies[0].atm4, ap.beta_ozone, 1 + atmosphere::lut_layer("earth"));
+  const atmosphere::Luts L = atmosphere::make_luts(ap, R);
   const gfx::Shot s = off.render(p, 1.0f, W, H);
   std::mt19937 rng(17);
   int bad = 0, n = 0, glow = 0;
@@ -726,8 +730,14 @@ void test_atmosphere_gpu(gfx::Offscreen& off) {
     double t0 = std::max(-bb - sq, 0.0), t1 = -bb + sq;
     const cam::Hit hit = cam::ray_sphere(pos, d, R);
     Vec3 surf{0, 0, 0};
-    if (hit.hit) { t1 = std::min(t1, hit.t); const Vec3 nrm = (1.0 / R) * (pos + hit.t * d); const double v = 0.3 * std::max(dot(nrm, sun), 0.0); surf = {v, v, v}; }
-    const atmosphere::Result r = atmosphere::integrate(ap, R, pos, d, t0, t1, sun, 1.0, 16, 6);
+    if (hit.hit) {  // a grey Lambert surface lit through the atmosphere
+      t1 = std::min(t1, hit.t);
+      const Vec3 nrm = (1.0 / R) * (pos + hit.t * d);
+      const double v = 0.3 * std::max(dot(nrm, sun), 0.0);
+      const Vec3 ts = atmosphere::lut_transmittance(L, R, dot(nrm, sun));
+      surf = {v * ts.x, v * ts.y, v * ts.z};
+    }
+    const atmosphere::Result r = atmosphere::integrate_lut(ap, L, pos, d, t0, t1, sun, 1.0, 16, true, hit.hit);
     const Vec3 want{surf.x * r.transmittance.x + r.inscatter.x, surf.y * r.transmittance.y + r.inscatter.y, surf.z * r.transmittance.z + r.inscatter.z};
     const size_t o = 4 * (size_t(y) * W + x);
     const double got[3] = {s.hdr[o], s.hdr[o + 1], s.hdr[o + 2]}, w3[3] = {want.x, want.y, want.z};
@@ -742,17 +752,142 @@ void test_atmosphere_gpu(gfx::Offscreen& off) {
   report(bad == 0 && glow > 40, "atmosphere GPU vs CPU", "Earth, %d pixels (%d in the limb glow), worst relative %.3f, %d bad", n, glow, worst, bad);
 }
 
-// Titan seen from space is an orange-brown haze, not a grey disc with a blue blotch: the mean colour of the disc has R > G > B. Without the haze absorption
-// (the model before 2026-11-25) the disc is neutral, so the check must fail there (mutation of the test itself).
+// The height of the atmosphere, found in the GPU image: above ~45 km the limb is optically thin (red grazing optical depth < 0.02, the ozone layer
+// ends at 40 km, aerosols are gone), so its radiance falls as the density along the tangent ray: L ~ exp(-h / H) sqrt(R + h), an e-folding height
+// of H (1 + H / 2R) = 8.005 km for the 8 km Rayleigh scale height. Earth from 2 R, sun behind the camera, ~0.5 km per pixel at the limb; the
+// e-folding height is fitted to the red channel between 45 and 75 km tangent height. A wrong metres-to-radii conversion, top or scale height moves it.
+void test_limb_height_gpu(gfx::Offscreen& off) {
+  const double R = bodies::catalogue()[size_t(bodies::find("earth"))].radius, D = 2.0 * R;
+  const int W = 64, H = 720;
+  const double fov = 2.0 * std::atan(0.5 * H * 0.5e3 / std::sqrt(D * D - R * R));  // 0.5 km per pixel at the limb distance
+  const Vec3 pos{D, 0, 0}, sun{1, 0, 0};
+  const Vec3 tan_top{R * R / D, 0, R * std::sqrt(1 - R * R / (D * D))};  // the limb point straight "up" from the camera's view of the centre
+  const Vec3 aim = tan_top + (60e3) * normalize(tan_top);                 // frame centred at about 60 km tangent height
+  const cam::Basis b = cam::look_at(pos, aim, {0, 0, 1});  // image rows run along the local vertical at the limb
+  const atmosphere::Params ap = atmosphere::for_body("earth");
+  gfx::SceneParams p = scene_base(b, fov, W, H);
+  auto put = [](float* d, Vec3 x, double w = 0) { d[0] = float(x.x); d[1] = float(x.y); d[2] = float(x.z); d[3] = float(w); };
+  const Vec3 c{-1, 0, 0};
+  put(p.bodies[0].dir, c, D);
+  p.bodies[0].phys[0] = float(R); p.bodies[0].phys[1] = 0.3f; p.bodies[0].phys[2] = 0.0f; p.bodies[0].phys[3] = 5772.0f;
+  put(p.bodies[0].sun, sun, 1.0);
+  put(p.bodies[0].obs, c, 1.0);
+  p.bodies[0].atm0[0] = float(ap.H_rayleigh); p.bodies[0].atm0[1] = float(ap.H_mie); p.bodies[0].atm0[2] = float(ap.top); p.bodies[0].atm0[3] = float(ap.g);
+  put(p.bodies[0].atm1, ap.beta_rayleigh); put(p.bodies[0].atm2, ap.beta_mie); put(p.bodies[0].atm3, ap.beta_abs);
+  put(p.bodies[0].atm4, ap.beta_ozone, 1 + atmosphere::lut_layer("earth"));
+  const gfx::Shot s = off.render(p, 1.0f, W, H);
+  double sx = 0, sy = 0, sxx = 0, sxy = 0;
+  int n = 0;
+  double h_top = -1, h_min = 1e9, h_max = -1e9, peak_b = 0, fit_lo = 1e9, fit_hi = -1e9;
+  for (int y = 0; y < H; ++y) {
+    const Vec3 d = cam::pixel_ray(b, W / 2 + 0.5, y + 0.5, W, H, fov);
+    if (cam::ray_sphere(pos, d, R).hit) continue;
+    const double h = norm(cross(pos, d)) - R;  // tangent height of the ray
+    const float* px = &s.hdr[4 * (size_t(y) * W + W / 2)];
+    h_min = std::min(h_min, h); h_max = std::max(h_max, h);
+    peak_b = std::max(peak_b, double(px[2]));
+    if (h < 45e3 || h > 75e3 || px[0] <= 0) continue;
+    fit_lo = std::min(fit_lo, h); fit_hi = std::max(fit_hi, h);
+    const double lx = h / 1e3, ly = std::log(double(px[0]));
+    sx += lx; sy += ly; sxx += lx * lx; sxy += lx * ly; ++n;
+  }
+  for (int y = 0; y < H; ++y) {  // the highest tangent height where the blue limb is still at 1 % of its brightest
+    const Vec3 d = cam::pixel_ray(b, W / 2 + 0.5, y + 0.5, W, H, fov);
+    if (cam::ray_sphere(pos, d, R).hit) continue;
+    if (s.hdr[4 * (size_t(y) * W + W / 2) + 2] >= 0.01 * peak_b) h_top = std::max(h_top, norm(cross(pos, d)) - R);
+  }
+  const double slope = (n * sxy - sx * sy) / (n * sxx - sx * sx), He = -1.0 / slope;
+  // the fit must span the band (a frame turned the wrong way once gave rows 2 km apart and a meaningless pass)
+  report(n > 40 && fit_lo < 46e3 && fit_hi > 74e3 && std::abs(He - 8.005) < 0.03 * 8.005, "limb height (e-fold vs scale height)",
+         "e-folding height %.3f km from %d rows at 45-75 km (expected 8.005 = 8 km Rayleigh scale height); frame %.0f..%.0f km; blue at 1 %% of its peak up to %.0f km", He, n,
+         h_min / 1e3, h_max / 1e3, h_top / 1e3);
+}
+
+// Riding along with the ISS (block 4): the camera at the SGP4 position, the frame radial / along-track / orbit normal, free look without roll.
+// Oracle: seen from a height h above a sphere of radius R the horizon lies acos(R / (R + h)) below the horizontal (about 20.6 deg at 420 km).
+// With the camera level (pitch 0) and looking along d = fwd + a right + b up, the horizon is where b = -tan(dip) sqrt(1 + a^2): the solid limb
+// (no atmosphere, no sky) is found in three columns of the GPU image and must sit within 1 px of that row; the two side columns at +-a must agree,
+// which a rolled camera would not do. Also: the eye is at the satellite (within 1 m), and the wheel neither zooms nor ends the ride.
+void test_ride_along_gpu(gfx::Offscreen& off) {
+  const int iss = satellites::find("iss"), earth = bodies::find("earth");
+  if (iss < 0 || earth < 0 || !satellites::active()) { report(false, "ride along (ISS horizon)", "no ISS or no Earth"); return; }
+  Session s;
+  s.body = earth;
+  time::Epoch t = time::from_calendar(2026, 12, 19, 12, 0, 0);
+  kepler::State st;
+  auto sunlit = [&](const time::Epoch& e) {  // the ISS in sunlight and the Sun at least 30 deg above its horizontal
+    if (!satellites::active()->state_barycentric(iss, e, st)) return false;
+    const Vec3 r = normalize(st.r - bodies::position(earth, e)), sun = normalize(bodies::position(0, e) - st.r);
+    return dot(r, sun) > 0.5;
+  };
+  int tries = 0;
+  while (!sunlit(t) && tries++ < 200) t = time::advance(t, 60.0);
+  s.set_epoch(t);
+  s.atmospheres = false;
+  s.sky_gain = 0;
+  s.fov_deg = 60;
+  s.start_ride(iss);
+  if (!s.riding()) { report(false, "ride along (ISS horizon)", "start_ride did not start the ride"); return; }
+  const Vec3 ep = bodies::position(earth, s.epoch);
+  satellites::active()->state_barycentric(iss, s.epoch, st);
+  const double eye_err = norm(s.camera_position() - st.r);
+  const double R = bodies::catalogue()[size_t(earth)].radius, rr = norm(st.r - ep), dip = std::acos(R / rr);
+  // face the Sun's azimuth, level: the horizon ahead is in daylight
+  const orbitcam::Frame f = s.body_frame();
+  const Vec3 up = normalize(st.r - ep), sun = normalize(bodies::position(0, s.epoch) - st.r);
+  const Vec3 sun_h = normalize(sun - dot(sun, up) * up);
+  s.cam.yaw = std::atan2(dot(sun_h, cross(up, f.y)), dot(sun_h, f.y));  // +yaw turns left: from along-track (f.y) towards up x f.y
+  s.cam.pitch = 0;
+  const double wheel_d = s.cam.distance;
+  s.wheel(3);
+  const bool wheel_ok = s.riding() && s.cam.distance == wheel_d;
+  const int W = 640, H = 720;
+  const Scene sc = s.scene(W, H);
+  const gfx::Shot shot = off.render(sc.params, sc.exposure, W, H);
+  const orbitcam::Pose ps = s.pose();
+  const double roll = std::asin(std::clamp(dot(ps.basis.right, up), -1.0, 1.0));  // a level camera has its right axis in the horizontal
+  const double tv = std::tan(0.5 * s.fov_deg * M_PI / 180), aspect = double(W) / H;
+  auto found = [&](int x) {  // first row from the top that is lit ground (FragCoord of its top edge)
+    for (int y = 0; y < H; ++y) {
+      const float* q = &shot.hdr[4 * (size_t(y) * W + size_t(x))];
+      if (q[0] + q[1] + q[2] > 1e-3f) return double(y);
+    }
+    return -1.0;
+  };
+  auto expected = [&](int x) {  // FragCoord y of the horizon in column x (pixel centre at x + 0.5)
+    const double a = ((x + 0.5) / W * 2 - 1) * tv * aspect;
+    const double ndc_y = -std::tan(dip) * std::sqrt(1 + a * a) / tv;
+    return 0.5 * H * (1 - ndc_y);
+  };
+  double worst = 0;
+  const int cols[3] = {W / 8, W / 2, W - 1 - W / 8};
+  double got[3];
+  for (int k = 0; k < 3; ++k) {
+    got[k] = found(cols[k]);
+    worst = std::max(worst, got[k] < 0 ? 1e9 : std::abs(got[k] - expected(cols[k])));
+  }
+  const double asym = std::abs(got[0] - got[2]);
+  report(eye_err < 1.0 && worst <= 1.0 && asym <= 1.0 && std::abs(roll) < 1e-9 && wheel_ok, "ride along (ISS horizon)",
+         "height %.1f km, dip %.3f deg: horizon rows %.0f / %.0f / %.0f, expected %.1f / %.1f / %.1f (worst %.2f px); sides differ by %.0f px; roll %.1e rad; "
+         "eye %.3f m from the ISS; wheel %s",
+         (rr - R) / 1000, dip * 180 / M_PI, got[0], got[1], got[2], expected(cols[0]), expected(cols[1]), expected(cols[2]), worst, asym, roll, eye_err,
+         wheel_ok ? "ignored" : "CHANGED THE RIDE");
+  s.select_sat(iss);  // a new selection ends the ride
+  report(!s.riding(), "ride along ends on a new selection", "%s", s.riding() ? "still riding" : "back to orbiting the ISS");
+}
+
+// Titan's colour on the GPU: the disc at full phase, summed over the image, is the geometric albedo; it must match the CPU's (atmosphere::
+// geometric_albedo, which core tests hold to Karkoschka 1994: 0.2735 / 0.2198 / 0.1295) within 3 %. Mutation: the haze without absorption, with
+// its own LUTs, must be grey (R/B under 1.5), so the check cannot pass on a grey disc.
 void test_titan_colour_gpu(gfx::Offscreen& off) {
-  const double R = 2.5755e6, D = 3.0 * R, fov = 40 * M_PI / 180;
-  const int W = 640, H = 360;
-  const Vec3 pos{D, 0, 0};
+  const double R = bodies::catalogue()[size_t(bodies::find("titan"))].radius, D = 200.0 * R;
+  const int W = 400, H = 400;
+  const atmosphere::Params real = atmosphere::for_body("titan");
+  const double Rt = R + real.top, fov = 2.0 * std::atan(1.25 * Rt / D);
+  const Vec3 pos{D, 0, 0}, sun{1, 0, 0};  // the Sun behind the camera: full phase
   const cam::Basis b = cam::look_at(pos, {0, 0, 0}, {0, 0, 1});
-  const Vec3 sun = normalize(Vec3{0.8, 0.3, 0.2});
-  auto disc_mean = [&](bool absorb, double out[3]) {
-    atmosphere::Params ap = atmosphere::for_body("titan");
-    if (!absorb) ap.beta_abs = {0, 0, 0};
+  auto disc = [&](const atmosphere::Params& ap, double out[3]) {
+    off.set_atmosphere(atmosphere::lut_layer("titan"), ap, R);
     gfx::SceneParams p = scene_base(b, fov, W, H);
     auto put = [](float* d, Vec3 x, double w = 0) { d[0] = float(x.x); d[1] = float(x.y); d[2] = float(x.z); d[3] = float(w); };
     const Vec3 c{-1, 0, 0};
@@ -761,25 +896,26 @@ void test_titan_colour_gpu(gfx::Offscreen& off) {
     put(p.bodies[0].sun, sun, 1.0); put(p.bodies[0].obs, c, 1.0);
     p.bodies[0].atm0[0] = float(ap.H_rayleigh); p.bodies[0].atm0[1] = float(ap.H_mie); p.bodies[0].atm0[2] = float(ap.top); p.bodies[0].atm0[3] = float(ap.g);
     put(p.bodies[0].atm1, ap.beta_rayleigh); put(p.bodies[0].atm2, ap.beta_mie); put(p.bodies[0].atm3, ap.beta_abs);
+    put(p.bodies[0].atm4, ap.beta_ozone, 1 + atmosphere::lut_layer("titan"));
     const gfx::Shot s = off.render(p, 1.0f, W, H);
-    out[0] = out[1] = out[2] = 0;
-    size_t n = 0;
-    for (int y = 0; y < H; ++y)
-      for (int x = 0; x < W; ++x) {
-        const Vec3 d = cam::pixel_ray(b, x + 0.5, y + 0.5, W, H, fov);
-        if (!cam::ray_sphere(pos, d, R).hit) continue;
-        const size_t o = 4 * (size_t(y) * W + x);
-        for (int q = 0; q < 3; ++q) out[q] += s.hdr[o + q];
-        ++n;
-      }
-    for (int q = 0; q < 3; ++q) out[q] /= double(std::max<size_t>(n, 1));
+    const double pix = 2.0 * std::tan(fov / 2) / H;  // radians per pixel (narrow field: solid angle pix^2)
+    double sum[3] = {0, 0, 0};
+    for (size_t i = 0; i < size_t(W) * H; ++i)
+      for (int q = 0; q < 3; ++q) sum[q] += s.hdr[4 * i + size_t(q)];
+    const double disc_sr = M_PI * (R / D) * (R / D);
+    for (int q = 0; q < 3; ++q) out[q] = sum[q] * pix * pix / disc_sr;
   };
-  double a[3], g[3];
-  disc_mean(true, a);
-  disc_mean(false, g);
-  const bool orange = a[0] > a[1] && a[1] > a[2] && a[0] / a[2] > 2.0;
-  const bool grey_is_orange = g[0] > g[1] && g[1] > g[2] && g[0] / g[2] > 2.0;
-  report(orange && !grey_is_orange, "titan haze colour", "disc mean RGB %.4f %.4f %.4f (R/B %.2f); without absorption %.4f %.4f %.4f (R/B %.2f)", a[0], a[1], a[2], a[0] / a[2], g[0], g[1], g[2], g[0] / g[2]);
+  atmosphere::Params grey = real;
+  grey.beta_abs = {0, 0, 0};
+  double g[3], a[3];
+  disc(grey, g);
+  disc(real, a);  // last: leaves the real Titan LUTs in place
+  const Vec3 want = atmosphere::geometric_albedo(real, atmosphere::make_luts(real, R), 0.27);
+  const double w3[3] = {want.x, want.y, want.z};
+  double worst = 0;
+  for (int q = 0; q < 3; ++q) worst = std::max(worst, std::abs(a[q] - w3[q]) / w3[q]);
+  report(worst < 0.03 && g[0] / g[2] < 1.5, "titan colour (geometric albedo)", "GPU %.4f %.4f %.4f vs CPU %.4f %.4f %.4f (worst %.1f %%; Karkoschka 0.2735 0.2198 0.1295); without absorption R/B %.2f",
+         a[0], a[1], a[2], w3[0], w3[1], w3[2], 100 * worst, g[0] / g[2]);
 }
 
 void test_hdr10_gpu(gfx::Offscreen& off) {
@@ -805,6 +941,56 @@ void test_hdr10_gpu(gfx::Offscreen& off) {
     for (int k = 0; k < 3; ++k) worst = std::max(worst, std::abs(got[k] - w3[k]));
     report(worst < 1.5e-3, "HDR10 (PQ, BT.2020) vs CPU", "radiance %6.2f: code (%.4f %.4f %.4f) vs (%.4f %.4f %.4f), worst %.1e", radiance, got[0], got[1], got[2], w3[0], w3[1], w3[2], worst);
   }
+}
+
+// The HDR window (tone-map mode 2 into the A2B10G10R10 / HDR10_ST2084 swapchain format): scene radiance below and inside the shoulder, with and without
+// a UI image composited (opaque, half-covered, coloured), against hdr10::window_encode on the CPU, code value by code value (10 bits).
+void test_hdr_window_gpu(gfx::Offscreen& off) {
+  const int W = 320, H = 240;
+  const double paper = 203, peak = 1000, ui_white = 180;
+  std::vector<uint8_t> ui(size_t(W) * H * 4, 0);
+  struct Block { int x0, x1; hdr10::Ui px; const char* name; };
+  const Block blocks[] = {{150, 160, {255, 255, 255, 255}, "opaque white"}, {160, 170, {64, 64, 64, 128}, "half grey"}, {170, 180, {200, 30, 30, 230}, "red 90 %"}};
+  for (const Block& b : blocks)
+    for (int y = 100; y < 140; ++y)
+      for (int x = b.x0; x < b.x1; ++x) {
+        uint8_t* q = &ui[4 * (size_t(y) * W + x)];
+        q[0] = b.px.r; q[1] = b.px.g; q[2] = b.px.b; q[3] = b.px.a;
+      }
+  int worst = 0, checked = 0;
+  std::string detail;
+  for (const bool with_ui : {false, true}) {
+    off.set_ui(with_ui ? ui : std::vector<uint8_t>{}, W, H);
+    for (const double radiance : {0.02, 0.3, 1.0, 5.0, 40.0}) {  // 4 and 61 nits ... 1015 and 8120 nits: the last two inside the shoulder (knee 750)
+      const cam::Basis b = cam::look_at({0, 0, 0}, {1, 0, 0}, {0, 0, 1});
+      gfx::SceneParams p = scene_base(b, 5 * M_PI / 180, W, H);
+      auto put = [](float* d, Vec3 x, double w = 0) { d[0] = float(x.x); d[1] = float(x.y); d[2] = float(x.z); d[3] = float(w); };
+      put(p.bodies[0].dir, {1, 0, 0}, 3.0);
+      p.bodies[0].phys[0] = 1.0f; p.bodies[0].phys[2] = float(radiance); p.bodies[0].phys[3] = 5772.0f;
+      put(p.bodies[0].sun, {1, 0, 0}, 1.0);
+      put(p.bodies[0].obs, {1, 0, 0}, 1.0);
+      gfx::PostParams post;
+      post.mode = 2.0f; post.paper_white = float(paper); post.peak = float(peak); post.ui_white = float(ui_white);
+      const gfx::Shot s = off.render(p, post, W, H);
+      auto check_px = [&](int x, int y, hdr10::Ui u, const char* what) {
+        const uint32_t v = s.ldr10[size_t(y) * W + x];
+        const double lin = s.hdr[4 * (size_t(y) * W + x)];  // the scene value the tone-map read (the disc is uniform: emissive, no limb darkening)
+        const Vec3 want = hdr10::window_encode({lin, lin, lin}, paper, peak, with_ui ? u : hdr10::Ui{}, ui_white);
+        const int got[3] = {int(v & 1023u), int((v >> 10) & 1023u), int((v >> 20) & 1023u)};
+        const double w3[3] = {want.x, want.y, want.z};
+        for (int k = 0; k < 3; ++k) {
+          const int d = std::abs(got[k] - int(std::lround(1023.0 * w3[k])));
+          if (d > worst) { worst = d; detail = std::string(what) + " at radiance " + std::to_string(radiance); }
+        }
+        ++checked;
+      };
+      check_px(W / 2 - 20, H / 2, {}, "scene");
+      for (const Block& bl : blocks) check_px((bl.x0 + bl.x1) / 2, 120, bl.px, bl.name);
+    }
+  }
+  off.set_ui({}, W, H);
+  report(worst <= 1 && checked == 40, "HDR window (PQ, shoulder, UI) vs CPU", "%d pixels: radiance 0.02 .. 40 (inside the shoulder above 3.7), opaque / half / coloured UI, worst %d of 1023 codes%s%s", checked, worst,
+         worst ? " at " : "", worst ? detail.c_str() : "");
 }
 
 void test_bloom_gpu(gfx::Offscreen& off) {
@@ -1008,6 +1194,7 @@ void test_camera_outside_bodies() {
   auto check = [&](Session& s, const char* what) {
     const Vec3 p = s.observer().pos;
     for (size_t i = 0; i < cat.size(); ++i) {
+      if (!s.shown(int(i))) continue;  // a small moon without moons.obe is not drawn and does not push the camera out (v3 block 7)
       const double ratio = norm(p - bodies::position(int(i), s.epoch)) / cat[i].radius;
       worst = std::min(worst, ratio);
       if (ratio < orbitcam::kMinRadii * (1 - 1e-9)) { if (bad++ < 5) std::printf("  inside %s (%.4f R) %s focus %s d %.3e\n", std::string(cat[i].name).c_str(), ratio, what, std::string(s.current().name).c_str(), s.cam.distance); }
@@ -1435,6 +1622,7 @@ void test_exposure_gpu(gfx::Offscreen& off) {
       put4(p.bodies[0].sun, sun, 1.0); put4(p.bodies[0].obs, c, 1.0);
       p.bodies[0].atm0[0] = float(ap.H_rayleigh); p.bodies[0].atm0[1] = float(ap.H_mie); p.bodies[0].atm0[2] = float(ap.top); p.bodies[0].atm0[3] = float(ap.g);
       put4(p.bodies[0].atm1, ap.beta_rayleigh); put4(p.bodies[0].atm2, ap.beta_mie); put4(p.bodies[0].atm3, ap.beta_abs);
+      put4(p.bodies[0].atm4, ap.beta_ozone, 1 + atmosphere::lut_layer("earth"));
       return p;
     };
     const gfx::Shot a1 = off.render(make(1.0, false), 1.0f, W, H), a2 = off.render(make(2.0, false), 1.0f, W, H);
@@ -1521,6 +1709,61 @@ void test_exposure_gpu(gfx::Offscreen& off) {
   }
 }
 
+// Body culling (Session::scene sends the shader only the bodies that can touch the screen) must not change one bit of the image: fixed scenes, a hop at
+// 0.9999 c (aberration moves bodies across the sky) and 200 random looks around. Non-vacuous: some scenes must actually drop bodies.
+void test_body_culling(gfx::Offscreen& off) {
+  struct Case { std::string name; Session s; int w, h; };
+  std::vector<Case> cases;
+  const double aspect = 16.0 / 9;
+  auto base = [] { Session s; s.set_epoch(time::from_calendar(2026, 12, 19, 12, 0, 0)); return s; };
+  { Session s = base(); s.set_distance_radii(3); cases.push_back({"earth 3 R", s, 640, 360}); }
+  { Session s = base(); s.select(bodies::find("saturn")); s.set_distance_radii(3); s.cam.lat = 0.35; cases.push_back({"saturn rings", s, 640, 360}); }
+  for (const auto v : {views::View::Moons, views::View::System}) {
+    Session s = base();
+    s.set_aspect(aspect);
+    s.select(bodies::find("jupiter"));
+    s.go_to(v, aspect);
+    for (int i = 0; i < 120; ++i) s.tick(1.0 / 60);
+    cases.push_back({v == views::View::Moons ? "jupiter moons view" : "system view", s, 640, 360});
+  }
+  for (const double at : {0.02, 0.5, 0.97}) {
+    Session s = base();
+    s.hop_beta = 0.9999;
+    s.start_hop(bodies::find("jupiter"));
+    for (int i = 0; i < 100000 && s.mode == Mode::Align; ++i) s.tick(1.0 / 60);
+    s.trip_tau = at * s.plan.prof.total_tau();
+    s.trip_t = s.plan.prof.coord_time(s.trip_tau);
+    s.epoch = time::advance(s.plan.t0, s.trip_t);
+    s.tick(0.0);
+    cases.push_back({"hop at " + std::to_string(int(100 * at)) + " % of ship time", s, 640, 360});
+  }
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<double> yaw(-M_PI, M_PI), pitch(-1.4, 1.4), fov(20, 120);
+  for (int k = 0; k < 200; ++k) {
+    Session s = cases[size_t(k % 4)].s;  // earth, saturn, the moons view, the system view
+    s.cam.yaw = yaw(rng); s.cam.pitch = pitch(rng); s.fov_deg = fov(rng);
+    cases.push_back({"random look " + std::to_string(k), s, 160, 90});
+  }
+  int differ = 0, dropped_scenes = 0, worst_kept = 0, total = int(bodies::catalogue().size());
+  std::string first_bad;
+  for (Case& c : cases) {
+    c.s.cull_bodies = false;
+    const Scene all = c.s.scene(c.w, c.h);
+    c.s.cull_bodies = true;
+    const Scene some = c.s.scene(c.w, c.h);
+    const gfx::Shot a = off.render(all.params, all.exposure, c.w, c.h), b = off.render(some.params, some.exposure, c.w, c.h);
+    const bool same = a.hdr.size() == b.hdr.size() && std::memcmp(a.hdr.data(), b.hdr.data(), a.hdr.size() * sizeof a.hdr[0]) == 0;
+    if (!same) { ++differ; if (first_bad.empty()) first_bad = c.name; }
+    dropped_scenes += some.drawn < all.drawn;
+    if (c.name.rfind("random", 0) != 0) {
+      std::printf("  info culling %-26s %2d of %2d bodies drawn%s\n", c.name.c_str(), some.drawn, all.drawn, same ? "" : "  IMAGE DIFFERS");
+      worst_kept = std::max(worst_kept, some.drawn);
+    }
+  }
+  report(differ == 0 && dropped_scenes > 100, "body culling is invisible", "%zu scenes (%d random looks), %d differ%s%s; %d drop bodies (of %d in the catalogue)", cases.size(), 200, differ,
+         first_bad.empty() ? "" : ", first: ", first_bad.c_str(), dropped_scenes, total);
+}
+
 // The Earth's night side at the default settings (physical and automatic exposure): the city lights must be clearly visible. Regression of 2026-11-25: the
 // lights had a radiance of 0.004 (0.4 % of a full-sun white surface: sRGB 11 of 255 at the brightest texel), invisible against the sky.
 void test_city_lights_visible(gfx::Offscreen& off) {
@@ -1536,6 +1779,9 @@ void test_city_lights_visible(gfx::Offscreen& off) {
     s.body = bodies::find("earth");
     s.set_epoch(time::from_calendar(2026, 11, 24, 23, 0, 0));  // local midnight over Europe, Africa and the Near East
     s.night_gain = probe.night_gain; s.cloud_strength = probe.cloud_strength; s.surf_texel_angle = probe.surf_texel_angle; s.surf_luma = probe.surf_luma;
+    // with the 24K day map and the 43K night tiles installed the maps live in the tiled bindings: without these flags the shader reads the empty
+    // single-image bindings and the night side is black (found 2026-12-19 when omarchy got the v2 data)
+    s.surf_tiled = probe.surf_tiled; s.night_tiled = probe.night_tiled;
     s.set_distance_radii(3);
     s.set_direction(-1.0 * s.sun_direction());  // looking at the hemisphere that faces away from the Sun
     s.fov_deg = 40;
@@ -1655,10 +1901,12 @@ Session view_session(const char* body, double aspect, View v, bool instant = tru
   return s;
 }
 
-std::vector<int> moons_of(int planet) {
+// the moons of a planet; with a date, only those that exist then (without moons.obe the small moons do not, and the views ignore them)
+std::vector<int> moons_of(int planet, const time::Epoch* t = nullptr) {
   std::vector<int> m;
   const auto& cat = bodies::catalogue();
-  for (int i = 0; i < int(cat.size()); ++i) if (cat[size_t(i)].parent == planet && planet > 0) m.push_back(i);
+  for (int i = 0; i < int(cat.size()); ++i)
+    if (cat[size_t(i)].parent == planet && planet > 0 && (!t || bodies::exists(i, *t))) m.push_back(i);
   return m;
 }
 
@@ -1674,13 +1922,13 @@ void test_view_fit() {
       for (const View v : {View::Planet, View::Moons, View::System}) {
         Session s = view_session(name, aspect, v);
         if (v == View::Planet) { bad += std::abs(s.cam.distance / s.current().radius - 3.0) > 1e-9; ++cases; continue; }
-        if (v == View::Moons && moons_of(s.body).empty()) continue;
+        if (v == View::Moons && moons_of(s.body, &s.epoch).empty()) continue;
         for (const double lat : {0.0, 0.4, -0.9, 1.3}) {
           s.cam.lat = lat;
           s.go_to(v, aspect, true);  // fits at the camera's own latitude
           // the orbits to be seen: the moons about the planet, or Neptune about the Sun
           std::vector<std::pair<int, int>> orbits;
-          if (v == View::Moons) for (const int m : moons_of(s.body)) orbits.push_back({m, s.body});
+          if (v == View::Moons) for (const int m : moons_of(s.body, &s.epoch)) orbits.push_back({m, s.body});
           else orbits.push_back({bodies::find("neptune"), 0});
           std::vector<Vec3> pts;
           for (const auto& [idx, c] : orbits) {
@@ -1832,10 +2080,10 @@ void test_view_rules() {
   Session m = view_session("moon", a, View::Moons, false);
   ok = ok && m.body == bodies::find("earth") && m.has_moons() && m.mode == Mode::Orbit;
   // no moons: refused, with a reason, nothing moved
-  Session mars = view_session("mars", a, View::Planet);
+  Session mars = view_session("venus", a, View::Planet);  // v3: Mars has Phobos and Deimos (with moons.obe); Venus has no moon
   const double d0 = mars.cam.distance;
   const std::string why = mars.go_to(View::Moons, a);
-  ok = ok && !why.empty() && !mars.has_moons() && mars.cam.distance == d0 && !mars.transitioning() && mars.body == bodies::find("mars");
+  ok = ok && !why.empty() && !mars.has_moons() && mars.cam.distance == d0 && !mars.transitioning() && mars.body == bodies::find("venus");
   const std::string sun_why = view_session("sun", a, View::Planet).go_to(View::Moons, a);
   ok = ok && !sun_why.empty();
   // ... and from a moon, the other two views stay on the moon
@@ -1849,7 +2097,7 @@ void test_view_rules() {
   e.wheel(-30);
   for (int i = 0; i < 300; ++i) e.tick(1.0 / 60.0);
   follows = follows && e.current_view(a) == View::Moons;   // 20 x farther than 3 R: nearer in log distance to the Moons view than to either end
-  Session nm = view_session("mars", a, View::Planet);
+  Session nm = view_session("venus", a, View::Planet);
   for (const double f : {1.0, 1e3, 1e6}) { nm.cam.distance = nm.view_distance(View::Planet, a) * f; follows = follows && nm.current_view(a) != View::Moons; }
   report(ok && follows, "view rules", "moon -> Moons focuses %s; no moons refused (\"%s\"); current_view follows the distance and wheel zoom", std::string(bodies::catalogue()[size_t(m.body)].name).c_str(), why.c_str());
 }
@@ -2517,7 +2765,7 @@ void test_view_overlay_speed() {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / n;
     if (v == View::Planet) planet = ms; else worst = std::max(worst, ms);
   }
-  report(worst < 3.0 && planet < 1.0, "overlay cost", "build_overlay at 2560x1440 for 18 bodies: worst view %.3f ms (limit 3), planet view with no lines %.3f ms", worst, planet);
+  report(worst < 3.0 && planet < 1.0, "overlay cost", "build_overlay at 2560x1440 for every body: worst view %.3f ms (limit 3), planet view with no lines %.3f ms", worst, planet);
 }
 
 // ---- the UI: logic without a window, and the layout in a headless ImGui --------------------------------------------------------------------------
@@ -3143,7 +3391,7 @@ void test_whatif() {
     s.rate = 2629800;
     run(s, 5.0);
     bool finite = true;
-    for (int i = 0; i < 18; ++i) { const Vec3 p = bodies::position(i, s.epoch); finite = finite && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
+    for (int i = 0; i < int(bodies::kCount); ++i) { const Vec3 p = bodies::position(i, s.epoch); finite = finite && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
     check(s.paused && s.whatif_notice.find("end of the ephemeris") != std::string::npos && time::diff(bodies::ephemeris()->end(), s.epoch) == 0.0, "stops at the end with a notice");
     check(s.whatif() && s.whatif_restarts == 0 && finite, "no restart, finite positions");
     Session j;
@@ -3201,14 +3449,14 @@ void test_whatif_sets_and_long_run() {
   auto check = [&](bool c, const std::string& what) { if (!c) { ok = false; std::printf("  debug what if sets: %s\n", what.c_str()); } };
   const int W = 1600, H = 900;
   const double a = double(W) / H;
-  struct Set { const char* moon; const char* host; };
+  struct Set { const char* moon; const char* host; double factor = 100; };
   std::string shown;
-  for (const Set& st : {Set{"titan", "Saturn"}, Set{"triton", "Neptune"}, Set{"charon", "Pluto"}, Set{"moon", "Earth"}, Set{"io", "Jupiter"}}) {
+  for (const Set& st : {Set{"titan", "Saturn"}, Set{"triton", "Neptune"}, Set{"charon", "Pluto", 10}, Set{"moon", "Earth"}, Set{"io", "Jupiter"}}) {
     Session s;
     s.body = bodies::find(st.moon);
     s.set_distance_radii(3.0);
     const int b = bodies::find(st.moon);
-    check(s.whatif_begin(b, 100.0, a).empty(), std::string(st.moon) + " begins");
+    check(s.whatif_begin(b, st.factor, a).empty(), std::string(st.moon) + " begins");  // Charon x10: x100 makes it 12 times heavier than Pluto and the pair collides (a merge, like Phobos into Mars below)
     check(display_name(bodies::catalogue()[size_t(s.body)].name) == st.host, std::string(st.moon) + ": its planet is selected");
     check(s.whatif_sentence().find("Nothing has moved") != std::string::npos, std::string(st.moon) + ": nothing moved at the start");
     for (int i = 0; i < 1200; ++i) s.tick(1.0 / 60);  // 20 s at 1 day/s = 20 days
@@ -3217,7 +3465,7 @@ void test_whatif_sets_and_long_run() {
     int best = -1; double far = 0;
     const auto& cat = bodies::catalogue();
     for (int i = 0; i < int(cat.size()); ++i) {
-      if (cat[size_t(i)].parent != s.body) continue;
+      if (cat[size_t(i)].parent != s.body || !s.shown(i)) continue;  // not in the run: a small moon without moons.obe (v3 block 7)
       const double d = norm((bodies::position(i, s.epoch) - bodies::position(s.body, s.epoch)) - (bodies::reference_state(i, s.epoch).r - bodies::reference_state(s.body, s.epoch).r));
       if (d > far) { far = d; best = i; }
     }
@@ -3226,7 +3474,10 @@ void test_whatif_sets_and_long_run() {
     const std::string want = (who == "Moon" ? "The Moon" : who) + " is " + distance_text_m(far) + " from where it would really be around " + st.host + ".";
     check(best >= 0 && far > 1000.0, std::string(st.moon) + ": the moon moved");
     check(sentence == want, std::string(st.moon) + ": '" + sentence + "' != '" + want + "'");
-    if (std::string(st.moon) != "io") check(best == b, std::string(st.moon) + ": the moon whose mass changed is the one that moved most");
+    // The moon that moved most is the one whose mass changed where it is alone or dominant. Not for Io (Europa and Ganymede are locked to it in resonance)
+    // nor, since v3, Titan: made 100 times heavier it pulls Iapetus (79-day orbit) further than its own orbit changes. The sentence names whichever moved
+    // most, which the check above verifies independently.
+    if (std::string(st.moon) != "io" && std::string(st.moon) != "titan") check(best == b, std::string(st.moon) + ": the moon whose mass changed is the one that moved most");
     if (shown.size() < 400) shown += (shown.empty() ? "" : " | ") + sentence;
     s.whatif_end(a);
   }
@@ -3236,6 +3487,7 @@ void test_whatif_sets_and_long_run() {
     s.set_epoch(time::from_calendar(2037, 11, 1, 0, 0, 0));
     s.set_aspect(a);
     check(s.whatif_begin(bodies::find("mars"), 100.0, a).empty(), "long run begins");  // a mass that keeps the system together for 2 years (Jupiter x100 throws planets out past 400 au)
+    std::string fell;  // v3: Phobos and Deimos, far too slow for the heavier Mars, fall into it: merged and said so, not flung out past the history
     s.set_distance_radii(s.max_distance() / s.current().radius);  // 150 au in a what-if: the farthest sight, 20 h of light to Neptune's far side
     s.tick(1.0 / 60);
     check(s.rate == Session::kRateSteps[5], "1 month/s");
@@ -3246,12 +3498,13 @@ void test_whatif_sets_and_long_run() {
       s.tick(1.0 / 60);
       if (s.rate != Session::kRateSteps[5]) s.rate = Session::kRateSteps[5];  // a slow machine drops it; the test is about the length of the run
       biggest = std::max(biggest, s.whatif_history_size());
-      for (int i = 0; i < 18; ++i) { const Vec3 p = bodies::position(i, s.epoch); finite = finite && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
+      for (int i = 0; i < int(bodies::kCount); ++i) { const Vec3 p = bodies::position(i, s.epoch); finite = finite && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
       if (frames % 50 == 0) {  // the scene's lookups: light time from the far camera, then the next tick sees whether the history sufficed
         const Overlay ov = build_overlay(s, W, H, OverlayOptions{});
         finite = finite && !ov.labels.empty();
       }
       clamped = clamped || s.whatif_notice.find("remembers") != std::string::npos;
+      if (fell.empty() && s.whatif_notice.find("fell into") != std::string::npos) fell = s.whatif_notice;
       ended = s.paused;
     }
     // one state per minute, plus the short last step of every frame inside the window (at 1 month/s a frame is 12 h, so at most 3 in 30 h)
@@ -3260,6 +3513,12 @@ void test_whatif_sets_and_long_run() {
     check(ended && s.whatif_notice.find("end of the ephemeris") != std::string::npos, "stops at the end of the ephemeris with its notice: '" + s.whatif_notice + "'");
     check(biggest <= cap, "history bounded: " + std::to_string(biggest) + " > " + std::to_string(cap));
     check(!clamped, "the 30 h history covers the farthest sight (no clamp notice during the run)");
+    if (bodies::exists(bodies::find("phobos"), time::from_calendar(2037, 11, 1, 0, 0, 0))) {
+      const auto mg = s.whatif_merges();
+      check(mg.size() == 2 && mg[0].into == bodies::find("mars") && mg[1].into == bodies::find("mars"), "Phobos and Deimos merged into Mars");
+      check(fell.find("Phobos and Deimos fell into Mars.") == 0 && !s.shown(bodies::find("phobos")), "the merge is told and the moons are no longer drawn: '" + fell + "'");
+      std::printf("  info what if merge: %s\n", fell.c_str());
+    }
     check(s.cam.distance > 0.99 * s.max_distance(), "the camera stayed at the distance limit");
     std::printf("  info what if long run: %d frames at 1 month/s to the end of the ephemeris, history at most %zu states (cap %zu), camera at 150 au\n", frames, biggest, cap);
   }
@@ -3277,11 +3536,19 @@ void test_whatif_sets_and_long_run() {
     (void)st;
   }
   std::printf("  info what if sentences: %s\n", shown.c_str());
-  report(ok, "what if sets and long run", "Titan, Triton, Charon, the Moon and Io x100: the sentence names the moon that moved and its planet; 1 month/s to 2040 with the camera at 150 au: bounded history, finite, ends with its notice; an overrun is reported");
+  report(ok, "what if sets and long run", "Titan, Triton, the Moon and Io x100, Charon x10: the sentence names the moon that moved and its planet; 1 month/s to 2040 with the camera at 150 au: bounded history, finite, ends with its notice; an overrun is reported");
+}
+
+// The probe tests need data/ephemeris/probes.obe; without it they would fail vacuously (and the path checks would dereference nothing): say so instead.
+bool skip_without_probes(const char* name) {
+  if (probes::active()) return false;
+  std::printf("SKIP %-28s probe data not installed (run tools/fetch_data.sh, or set OHOP_DATA)\n", name);
+  return true;
 }
 
 // v2 probes: which ones exist at a date, markers on the end of their paths, nothing without the file or in a what-if run
 void test_probe_overlay() {
+  if (skip_without_probes("probe markers and paths")) return;
   bool ok = true;
   auto check = [&](bool c, const std::string& what) { if (!c) std::printf("  debug probes: %s\n", what.c_str()); ok = ok && c; };
   const int W = 1280, H = 720;
@@ -3342,6 +3609,7 @@ void test_probe_overlay() {
 }
 
 void test_probe_card() {
+  if (skip_without_probes("probe card")) return;
   bool ok = true;
   auto check = [&](bool c, const std::string& what) { if (!c) std::printf("  debug probe card: %s\n", what.c_str()); ok = ok && c; };
   UiHeadless ui;
@@ -3367,6 +3635,7 @@ void test_probe_card() {
 }
 
 void test_probe_jumps() {
+  if (skip_without_probes("flyby jumps and probe view")) return;
   bool ok = true;
   auto check = [&](bool c, const std::string& what) { if (!c) std::printf("  debug probe jumps: %s\n", what.c_str()); ok = ok && c; };
   const int W = 1280, H = 720;
@@ -3403,12 +3672,14 @@ void test_probe_availability() {
   bool ok = true;
   auto check = [&](bool c, const std::string& what) { if (!c) std::printf("  debug probe availability: %s\n", what.c_str()); ok = ok && c; };
   const time::Epoch y2035 = time::from_calendar(2035, 1, 1, 0, 0, 0), y1990 = time::from_calendar(1990, 1, 1, 0, 0, 0);
-  check(probe_unavailable(0, y2035).empty(), "Voyager 1 exists in 2035");
-  check(probe_unavailable(3, y2035).find("ends 2030-01-01") != std::string::npos, "Parker in 2035: " + probe_unavailable(3, y2035));
-  check(probe_unavailable(2, y1990).find("starts 2006-01-19") != std::string::npos, "New Horizons in 1990: " + probe_unavailable(2, y1990));
   const events::Event& neptune = events::all()[5];
-  check(event_unavailable(neptune).empty(), "the Neptune flyby is available");
   const probes::Probes* keep = probes::active();
+  if (keep) {
+    check(probe_unavailable(0, y2035).empty(), "Voyager 1 exists in 2035");
+    check(probe_unavailable(3, y2035).find("ends 2030-01-01") != std::string::npos, "Parker in 2035: " + probe_unavailable(3, y2035));
+    check(probe_unavailable(2, y1990).find("starts 2006-01-19") != std::string::npos, "New Horizons in 1990: " + probe_unavailable(2, y1990));
+    check(event_unavailable(neptune).empty(), "the Neptune flyby is available");
+  }
   probes::set_active(nullptr);  // a clone updated without fetching the new data
   check(!probe_unavailable(0, y1990).empty() && !event_unavailable(neptune).empty(), "no reason given without probe data");
   Session s;
@@ -3417,6 +3688,10 @@ void test_probe_availability() {
   check(!s.jump_to(neptune).empty(), "the jump claims to work without data");
   check(time::diff(s.epoch, before) == 0.0 && s.body == body, "a refused jump moved the date or the focus");
   probes::set_active(keep);
+  if (!keep) {  // the checks above hold without the file; the ones below need it
+    report(ok, "probe availability", "reasons for a missing file and a refused jump that changes nothing (probe data not installed: the date and path checks were skipped)");
+    return;
+  }
   check(s.jump_to(neptune).empty(), "the jump works with data");
   // the path fades with AGE: the four bands span equal times, whatever the sampling density
   const ProbePath& path = probe_path(*keep, 1);
@@ -3518,16 +3793,17 @@ void test_views_session() {
 // and, once rescaled to the Bond albedo as the shader does (albedo = bond * texel / mean texel luminance), its AREA-weighted mean albedo stays close
 // to the Bond albedo: a map whose polar rows are much brighter or darker than its mean would otherwise skew the brightness of the body.
 void test_body_textures() {
-  int missing = 0, no_orient = 0, bad_albedo = 0;
+  int missing = 0, no_orient = 0, bad_albedo = 0, flat = 0;
   size_t n = 0;
   double worst = 1;
   std::string first_bad;
   for (const bodies::Body& b : bodies::catalogue()) {
     ++n;
     surface::Loaded t;
+    if (!surface::texture_file(b.name)) { ++flat; continue; }  // v3: Deimos and Uranus' moons have no global map (a flat albedo; core test_textures says why)
     if (!try_load_surface(b.name, t)) { ++missing; if (first_bad.empty()) first_bad = std::string(b.name); continue; }
     if (orient::find(b.name) < 0) { ++no_orient; first_bad = std::string(b.name); }
-    const bool usgs = b.name == "pluto" || b.name == "charon" || b.parent >= 5 && b.name != "moon";  // the new USGS maps; the planets' maps have dark oceans and the like (Earth 0.59)
+    const bool usgs = b.name == "pluto" || b.name == "charon" || (b.parent >= 5 && b.name != "moon");  // the new USGS maps; the planets' maps have dark oceans and the like (Earth 0.59)
     if (b.emissive || !usgs) continue;
     double sum = 0, wsum = 0;
     for (int y = 0; y < t.map.h; ++y) {
@@ -3543,7 +3819,9 @@ void test_body_textures() {
     if (ratio < 0.8 || ratio > 1.25) { ++bad_albedo; first_bad = std::string(b.name); }
     if (std::abs(std::log(ratio)) > std::abs(std::log(worst))) worst = ratio;
   }
-  report(missing == 0 && no_orient == 0 && bad_albedo == 0, "body textures", "%zu bodies: %d without a map, %d without orientation, %d of the USGS maps with area-weighted albedo outside 0.8-1.25 of Bond (worst %.3f)%s%s", n, missing, no_orient, bad_albedo, worst, first_bad.empty() ? "" : "; first: ", first_bad.c_str());
+  if (missing > 0)  // data not installed, not a defect (v3 block 7): say which and how to get them; the maps that are there are still checked below
+    std::printf("SKIP body textures (%2d missing) first: %s (run code/tools/fetch_data.sh, or set OHOP_DATA)\n", missing, first_bad.c_str());
+  report(no_orient == 0 && bad_albedo == 0 && flat == 6, "body textures", "%zu bodies (%d flat by design): %d without their map, %d without orientation, %d of the USGS maps with area-weighted albedo outside 0.8-1.25 of Bond (worst %.3f)%s%s", n, flat, missing, no_orient, bad_albedo, worst, first_bad.empty() ? "" : "; first: ", first_bad.c_str());
 }
 
 // Bodies that are not in focus use their own surface map, with their own orientation (the renderer's array of maps). A moon seen from its planet's
@@ -3551,6 +3829,252 @@ void test_body_textures() {
 // the per-pixel ratio is the map's albedo over the flat albedo: 1 everywhere for a flat disc, the texture's own variation for a textured one. The
 // ratio is compared with the map sampled on the CPU at the surface point of each pixel (box-filtered four times: about the mip the footprint asks for),
 // and with the same prediction for a mirrored longitude, which must fit clearly worse.
+// v3: Phobos as a triaxial ellipsoid (13.0 x 11.4 x 9.1 km, long axis towards Mars) through the real session -> shader path, against a double-precision
+// CPU ray cast with the same rotation: the silhouette pixel by pixel (unlit), then the Lambert shading pixel by pixel (lit: the normal is the quadric's
+// gradient, not the sphere's). The mean-radius sphere differs from the ellipsoid on many of the compared pixels, so a shader that ignored the shape fails.
+void test_ellipsoid_gpu(gfx::Offscreen& off) {
+  const int phobos = bodies::find("phobos");
+  if (phobos < 0 || !bodies::exists(phobos, time::from_calendar(2026, 11, 23, 12, 0, 0))) { report(true, "ellipsoid silhouette", "no moons.obe: skipped"); return; }
+  const int W = 960, H = 540;
+  const Vec3 ax = bodies::triaxial_radii(phobos);
+  const double Rm = bodies::catalogue()[size_t(phobos)].radius;
+  for (const double lon : {0.0, 0.9, 2.1}) {
+    Session s;
+    s.body = phobos;
+    s.set_epoch(time::from_calendar(2026, 11, 23, 12, 0, 0));
+    s.orbit_turn_seconds = 0;
+    s.set_distance_radii(3.0);
+    s.cam.lon = lon; s.cam.lat = 0.35;
+    s.fov_deg = 40;
+    Scene sc = s.scene(W, H);
+    gfx::SceneParams& p = sc.params;
+    p.bodies[0] = p.bodies[size_t(phobos)];  // only Phobos (its surface map is the focus layer, looked up for index 18: not drawn at index 0)
+    p.motion2[3] = 1.0f;
+    p.cull[0] = 0;
+    p.skyp[1] = 0;
+    p.extra[0] = 0;  // no eclipses: Mars may be between Phobos and the Sun
+    p.extra[3] = 0;  // no limb darkening of self-luminous discs
+    const gfx::BodyParams& bp = p.bodies[0];
+    const Vec3 C = bp.dir[3] * Vec3{bp.dir[0], bp.dir[1], bp.dir[2]};
+    const Vec3 r0{bp.rot[0][0], bp.rot[0][1], bp.rot[0][2]}, r1{bp.rot[1][0], bp.rot[1][1], bp.rot[1][2]}, r2{bp.rot[2][0], bp.rot[2][1], bp.rot[2][2]};
+    const Vec3 sun{bp.sun[0], bp.sun[1], bp.sun[2]};
+    cam::Basis b;
+    b.fwd = {p.fwd[0], p.fwd[1], p.fwd[2]}; b.right = {p.right[0], p.right[1], p.right[2]}; b.up = {p.up[0], p.up[1], p.up[2]};
+    const double fov = 2 * std::atan(double(p.view[0]));
+    // the scaled closest approach f (< 1: a hit) and, for a hit, the normal there
+    auto cast = [&](const Vec3& d, double& f, Vec3& n) {
+      const Vec3 o = -1.0 * C;  // camera relative to the centre
+      const Vec3 q0{dot(r0, o) / ax.x, dot(r1, o) / ax.y, dot(r2, o) / ax.z}, qd{dot(r0, d) / ax.x, dot(r1, d) / ax.y, dot(r2, d) / ax.z};
+      const double A = dot(qd, qd), Bq = dot(q0, qd);
+      f = dot(q0, q0) - Bq * Bq / A;
+      if (f >= 1) return;
+      const double sh = (-Bq - std::sqrt(Bq * Bq - A * (dot(q0, q0) - 1))) / A;
+      const Vec3 pb = q0 + sh * qd;  // on the unit sphere of the scaled frame
+      const Vec3 g{pb.x / ax.x, pb.y / ax.y, pb.z / ax.z};  // gradient in the body frame (the scaled point over the semi-axes)
+      n = normalize(g.x * r0 + g.y * r1 + g.z * r2);
+    };
+    // 1. silhouette, unlit
+    gfx::SceneParams pu = p;
+    pu.bodies[0].phys[2] = 1.0f;
+    const gfx::Shot su = off.render(pu, 1.0f, W, H);
+    // 2. lit, flat albedo
+    const gfx::Shot sl = off.render(p, 1.0f, W, H);
+    const double E = double(p.gain[0]) * bp.phys[1] * bp.sun[3];
+    int hits = 0, bad_mask = 0, bad_lit = 0, skipped = 0, differ_sphere = 0;
+    double worst_lit = 0;
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        const Vec3 d = cam::pixel_ray(b, x + 0.5, y + 0.5, W, H, fov);
+        double f; Vec3 n;
+        cast(d, f, n);
+        if (std::abs(f - 1) < 4e-3) { ++skipped; continue; }  // the limb: float and double may disagree
+        const bool hit = f < 1;
+        const double miss_sphere = norm(cross(C, d)) / Rm;
+        if (hit != (miss_sphere < 1)) ++differ_sphere;
+        const size_t k = 4 * (size_t(y) * W + size_t(x));
+        if (hit != (su.hdr[k] > 0.5f)) ++bad_mask;
+        if (!hit) continue;
+        ++hits;
+        const double want = E * std::max(dot(n, sun), 0.0), got = sl.hdr[k];
+        worst_lit = std::max(worst_lit, std::abs(got - want) / E);
+        if (std::abs(got - want) > 2e-3 * E) ++bad_lit;
+      }
+    report(bad_mask == 0 && bad_lit == 0 && hits > 5000 && differ_sphere > hits / 20, "ellipsoid silhouette",
+           "Phobos lon %.1f: %d pixels on it, %d where the mean sphere differs, mask %d bad, shading %d bad (worst %.1e of full), %d limb skipped",
+           lon, hits, differ_sphere, bad_mask, bad_lit, worst_lit, skipped);
+  }
+}
+
+// v3 block 6: the spacecraft models. The shader's ray casting and shading against craft.hpp in double precision, from the very parameters the
+// session hands the shader: each pixel's part (a flat value per part), then the lit image (sunlight, shadows between parts, the planet's light).
+// Pixels where five rays across the pixel disagree on the part, or on the light (an edge of a shadow or a highlight), are left out.
+void test_craft_gpu(gfx::Offscreen& off) {
+  struct Case { const char* key; int y, mo, d, h; double dlon, dlat; };
+  const Case cases[] = {{"iss", 2026, 12, 19, 12, 0, 0}, {"iss", 2026, 12, 19, 12, 1.2, -0.5}, {"hubble", 2026, 12, 19, 12, 2.0, 0.3},
+                        {"voyager1", 2026, 12, 19, 12, 0, 0}, {"newhorizons", 2015, 7, 14, 11, 0.9, 0}, {"parker", 2024, 12, 24, 12, 1.4, 0},
+                        {"jwst", 2026, 12, 19, 12, 0, 0}, {"jwst", 2026, 12, 19, 12, 2.4, 0.4}};
+  const int W = 960, H = 540;
+  auto part_of = [](const gfx::PartParams& q) {
+    craft::Part p;
+    p.kind = craft::Kind(int(q.c[3] + 0.5f));
+    p.sides = int(q.mat[3] + 0.5f);
+    p.centre = {q.c[0], q.c[1], q.c[2]};
+    p.ex = {q.ex[0], q.ex[1], q.ex[2]}; p.ey = {q.ey[0], q.ey[1], q.ey[2]}; p.ez = {q.ez[0], q.ez[1], q.ez[2]};
+    p.half = {q.ex[3], q.ey[3], q.ez[3]};
+    return p;
+  };
+  for (const Case& c : cases) {
+    Session s;
+    s.set_epoch(time::from_calendar(c.y, c.mo, c.d, c.h, 0, 0));
+    s.orbit_turn_seconds = 0;
+    s.fov_deg = 40;
+    s.set_aspect(double(W) / H);
+    const int sat = satellites::find(c.key);
+    int pr = -1;
+    for (int j = 0; j < int(probes::catalogue().size()); ++j)
+      if (probes::catalogue()[size_t(j)].key == c.key) pr = j;
+    if (sat >= 0) s.select_sat(sat);
+    else s.select_probe(pr);
+    s.close_up(true);
+    if (s.focus_sat < 0 && s.focus_probe < 0) { report(true, "craft models", "%s: no position on this date (no probes.obe?): skipped", c.key); continue; }
+    s.cam.lon += c.dlon;
+    s.cam.lat = std::clamp(s.cam.lat + c.dlat, -1.4, 1.4);
+    Scene sc = s.scene(W, H);
+    gfx::SceneParams& p = sc.params;
+    const gfx::CraftParams cp0 = p.craft.craft[0];
+    const bool drawn = cp0.pos[3] > 0;
+    // the overlay agrees: no marker over a drawn model
+    const Overlay ov = build_overlay(s, W, H, OverlayOptions{});
+    bool resolved = false;
+    for (const OverlayProbe& m : sat >= 0 ? ov.sats : ov.probes) resolved = resolved || (m.probe == (sat >= 0 ? sat : pr) && m.resolved);
+    // the attitude, read back from the parameters: arrays square on to the Sun (ISS), the dish to the Earth (Voyager, New Horizons), the shield to the Sun
+    const Vec3 sun{cp0.sun[0], cp0.sun[1], cp0.sun[2]};
+    const int first = int(cp0.misc[1] + 0.5f), np = int(cp0.misc[2] + 0.5f);
+    double att_err = 0;
+    const Vec3 craft_pos = s.camera_position() + Vec3{cp0.pos[0], cp0.pos[1], cp0.pos[2]};
+    const Vec3 to_earth = normalize(bodies::position(bodies::find("earth"), s.epoch) - craft_pos);
+    const craft::Model* model = craft::model(c.key);
+    for (int k = 0; k < np && model; ++k) {
+      const gfx::PartParams& q = p.craft.parts[first + k];
+      const Vec3 ez{q.ez[0], q.ez[1], q.ez[2]};
+      if (model->parts[size_t(k)].track == craft::Track::SunTwoAxis) att_err = std::max(att_err, 1 - dot(ez, sun));
+      if ((std::string(c.key) == "voyager1" || std::string(c.key) == "newhorizons") && model->parts[size_t(k)].kind == craft::Kind::Dish && k == 1) att_err = std::max(att_err, 1 - dot(ez, to_earth));
+      if ((std::string(c.key) == "parker" || std::string(c.key) == "jwst") && k == 0) att_err = std::max(att_err, 1 - dot(ez, sun));
+    }
+    // only the craft: no bodies, no sky, no second craft
+    p.motion2[3] = 0; p.cull[0] = 0; p.skyp[1] = 0;
+    for (auto& r : p.rings) r.pole[3] = -1.0f;
+    p.craft.craft[1].pos[3] = 0;
+    gfx::SceneParams pid = p;
+    pid.craft.craft[0].flags[0] = 1;
+    const gfx::Shot sid = off.render(pid, 1.0f, W, H), slit = off.render(p, 1.0f, W, H);
+    std::vector<craft::Part> parts;
+    std::vector<craft::Material> mats;
+    for (int k = 0; k < np; ++k) {
+      const gfx::PartParams& q = p.craft.parts[first + k];
+      parts.push_back(part_of(q));
+      mats.push_back({{q.mat[0], q.mat[1], q.mat[2]}, {q.spec[0], q.spec[1], q.spec[2]}, q.spec[3]});
+    }
+    craft::Light L;
+    L.sun = sun; L.sun_irr = cp0.sun[3];
+    L.shine = {cp0.shine[0], cp0.shine[1], cp0.shine[2]}; L.shine_rad = cp0.shine[3]; L.shine_sin_rho = cp0.misc[0];
+    const double gain = p.gain[0], ref = gain * std::max(double(cp0.sun[3]), 1e-30);
+    cam::Basis b;
+    b.fwd = {p.fwd[0], p.fwd[1], p.fwd[2]}; b.right = {p.right[0], p.right[1], p.right[2]}; b.up = {p.up[0], p.up[1], p.up[2]};
+    const double fov = 2 * std::atan(double(p.view[0]));
+    // a 2 % shift of the whole model along the camera's right: how many compared pixels would change part (the test's sensitivity)
+    std::vector<craft::Part> moved = parts;
+    for (craft::Part& q : moved) q.centre = q.centre + (0.02 * model->view_radius()) * b.right;
+    int on = 0, bad_id = 0, edge = 0, compared = 0, bad_lit = 0, shade_edge = 0, would_move = 0;
+    double worst = 0;
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        const double off_px[5][2] = {{0.5, 0.5}, {0.2, 0.2}, {0.8, 0.2}, {0.2, 0.8}, {0.8, 0.8}};
+        craft::Hit hs[5];
+        Vec3 ds[5];
+        bool same = true;
+        for (int k = 0; k < 5; ++k) {
+          ds[k] = cam::pixel_ray(b, x + off_px[k][0], y + off_px[k][1], W, H, fov);
+          hs[k] = craft::cast(parts, {0, 0, 0}, ds[k]);
+          same = same && hs[k].part == hs[0].part;
+        }
+        if (!same) { ++edge; continue; }
+        const size_t i4 = 4 * (size_t(y) * W + size_t(x));
+        const int got_id = int(std::lround(sid.hdr[i4]));
+        if (got_id != hs[0].part + 1) ++bad_id;
+        if (hs[0].part < 0) continue;
+        ++on;
+        if (craft::cast(moved, {0, 0, 0}, ds[0]).part != hs[0].part) ++would_move;
+        Vec3 rads[5];
+        for (int k = 0; k < 5; ++k) rads[k] = gain * craft::radiance(parts, hs[k].part, hs[k].t * ds[k], hs[k].n, ds[k], L, true, &mats[size_t(hs[k].part)]);
+        bool smooth = true;
+        for (int k = 1; k < 5; ++k) smooth = smooth && norm(rads[k] - rads[0]) <= 0.02 * std::max(norm(rads[0]), ref);
+        if (!smooth) { ++shade_edge; continue; }
+        ++compared;
+        const double scale = std::max({ref, rads[0].x, rads[0].y, rads[0].z});
+        const double e = std::max({std::abs(slit.hdr[i4] - rads[0].x), std::abs(slit.hdr[i4 + 1] - rads[0].y), std::abs(slit.hdr[i4 + 2] - rads[0].z)}) / scale;
+        worst = std::max(worst, e);
+        if (e > 3e-3) ++bad_lit;
+      }
+    report(drawn && resolved && att_err < 1e-5 && on > 2000 && bad_id == 0 && bad_lit == 0 && compared > on / 2 && would_move > 100, "craft models",
+           "%s lon %+.1f: %d px on it (%d parts), %d edge px skipped; part ids %d bad; lit %d compared, %d bad (worst %.1e), %d shading-edge px; "
+           "a 2%% shift changes %d px; attitude error %.1e; marker hidden %d",
+           c.key, c.dlon, on, np, edge, bad_id, compared, bad_lit, worst, shade_edge, would_move, att_err, int(resolved));
+  }
+  // in the Earth's shadow the ISS is dark: find the first umbra on its orbit after the date
+  {
+    Session s;
+    s.set_epoch(time::from_calendar(2026, 12, 19, 12, 0, 0));
+    s.orbit_turn_seconds = 0;
+    s.fov_deg = 40;
+    s.select_sat(satellites::find("iss"));
+    s.close_up(true);
+    const time::Epoch t0 = s.epoch;
+    double lit_mean = -1, dark_mean = -1, dark_sun = -1;
+    for (int k = 0; k < 400 && (lit_mean < 0 || dark_mean < 0); ++k) {
+      s.set_epoch(time::advance(t0, 30.0 * k));
+      Scene sc = s.scene(W, H);
+      gfx::SceneParams& p = sc.params;
+      const float vis = p.craft.craft[0].sun[3];
+      const bool want_lit = lit_mean < 0 && vis > 0.5f, want_dark = dark_mean < 0 && vis == 0.0f;
+      if (!want_lit && !want_dark) continue;
+      p.motion2[3] = 0; p.cull[0] = 0; p.skyp[1] = 0;
+      for (auto& r : p.rings) r.pole[3] = -1.0f;
+      gfx::SceneParams pid = p;
+      pid.craft.craft[0].flags[0] = 1;
+      const gfx::Shot sid = off.render(pid, 1.0f, W, H), slit = off.render(p, 1.0f, W, H);
+      double sum = 0;
+      int n = 0;
+      for (size_t i = 0; i < size_t(W) * H; ++i)
+        if (sid.hdr[4 * i] > 0.5f) { sum += slit.hdr[4 * i] + slit.hdr[4 * i + 1] + slit.hdr[4 * i + 2]; ++n; }
+      const double mean = n ? sum / (3 * n) : -1;
+      if (want_lit) lit_mean = mean;
+      else { dark_mean = mean; dark_sun = vis; }
+    }
+    {  // what the models cost: the sunlit ISS close-up at 3840 x 2160, with and without the model (median of 15 frames each)
+      Session q;
+      q.set_epoch(time::from_calendar(2026, 12, 19, 11, 35, 0));
+      q.fov_deg = 40;
+      q.select_sat(satellites::find("iss"));
+      q.close_up(true);
+      Scene sc = q.scene(3840, 2160);
+      gfx::SceneParams without = sc.params;
+      without.craft.craft[0].pos[3] = 0;
+      std::vector<double> a, b;
+      for (int k = 0; k < 15; ++k) {
+        a.push_back(off.render(sc.params, 1.0f, 3840, 2160).timings.scene_ms);
+        b.push_back(off.render(without, 1.0f, 3840, 2160).timings.scene_ms);
+      }
+      std::sort(a.begin(), a.end());
+      std::sort(b.begin(), b.end());
+      std::printf("info  craft cost: ISS close-up over the Earth at 3840x2160, scene pass %.3f ms with the model, %.3f ms without (median of 15)\n", a[7], b[7]);
+    }
+    report(lit_mean > 0 && dark_mean >= 0 && dark_mean < 0.05 * lit_mean && dark_sun == 0, "craft in eclipse",
+           "ISS: mean radiance %.3g in sunlight, %.3g in the Earth's umbra (%.1f%%; the Earth's night side lights it a little)", lit_mean, dark_mean,
+           lit_mean > 0 ? 100 * dark_mean / lit_mean : -1.0);
+  }
+}
+
 void test_context_textures_gpu(gfx::Offscreen& off) {
   struct Case { const char* focus; const char* target; double dist_radii; };
   const Case cases[] = {{"earth", "moon", 60}, {"jupiter", "io", 14}, {"jupiter", "ganymede", 20}, {"io", "jupiter", 8}, {"jupiter", "europa", 20}, {"pluto", "charon", 20}};
@@ -3600,6 +4124,8 @@ void test_context_textures_gpu(gfx::Offscreen& off) {
       put3(sc.params.fwd, f); put3(sc.params.right, r); put3(sc.params.up, u);
       const double a = std::asin(bodies::catalogue()[size_t(target)].radius / bp.dir[3]);
       sc.params.view[0] = float(std::tan(a) * (H / 2.0) / R_PX);  // the disc is R_PX pixels in radius
+      sc.params.cull[0] = 0;  // the camera was re-aimed by hand: the session's culled list was for its own view, so draw every body
+      sc.params.motion2[3] = float(bodies::catalogue().size());
       return sc;
     };
     const Scene st = aim(s), sf = aim(flat);
@@ -3672,6 +4198,13 @@ void test_context_textures_gpu(gfx::Offscreen& off) {
 }
 
 int run_selftest(const std::string& shader_dir) {
+  // v3 block 7: nearly every check compares with real positions, so without the ephemeris the run would fail (or pass) for the wrong reason.
+  // Say so in one line and report "skipped" (ctest: SKIP_RETURN_CODE 77).
+  if (!bodies::ephemeris()) {
+    std::printf("SKIP selftest: it needs data/ephemeris/orbit-hop.obe (run code/tools/fetch_data.sh, or set OHOP_DATA); ctest -LE needs_data runs the "
+                "checks that need no data\n");
+    return kSelftestSkipped;
+  }
   gfx::reset_validation_counters();
   gfx::Context ctx({.validate = true});
   std::printf("GPU: %s (Vulkan %u.%u.%u), validation %s\n", ctx.props.deviceName, VK_API_VERSION_MAJOR(ctx.props.apiVersion), VK_API_VERSION_MINOR(ctx.props.apiVersion),
@@ -3704,13 +4237,17 @@ int run_selftest(const std::string& shader_dir) {
     test_rings_gpu(off);
     test_eclipse_gpu(off);
     test_atmosphere_gpu(off);
+    test_limb_height_gpu(off);
+    test_ride_along_gpu(off);
     test_titan_colour_gpu(off);
     test_hdr10_gpu(off);
+    test_hdr_window_gpu(off);
     test_bloom_gpu(off);
     test_limb_darkening_gpu(off);
     test_exposure_gpu(off);
     test_exposure_session();
     test_city_lights_visible(off);
+    test_body_culling(off);
     test_probe_overlay();
   test_probe_card();
   test_probe_jumps();
@@ -3727,6 +4264,8 @@ int run_selftest(const std::string& shader_dir) {
     test_start_date_order();
     test_body_textures();
     test_context_textures_gpu(off);
+    test_ellipsoid_gpu(off);
+    test_craft_gpu(off);
     ViewSettings v;
     const gfx::Shot s = off.render(make_params(v, 1920, 1080), 1.0f, 1920, 1080);
     std::printf("info  1080p scene %.3f ms, tone-map %.3f ms\n", s.timings.scene_ms, s.timings.tonemap_ms);

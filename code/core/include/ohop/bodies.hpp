@@ -12,9 +12,14 @@
 //  - Radii: IAU/JPL mean radii (https://ssd.jpl.nasa.gov/planets/phys_par.html). GM = G M with the masses on that page; Sun and Moon use GM directly.
 //  - Albedos: approximate Bond albedos (NASA fact sheets), for lit-sphere brightness only until real textures arrive in P3.
 //  - Without the ephemeris the Sun is fixed at the origin; the true Sun-barycentre offset is up to ~1.5 solar radii.
+//  - v3 small moons (Phobos, Deimos, Mimas, Enceladus, Tethys, Dione, Rhea, Iapetus, Miranda, Ariel, Umbriel, Titania, Oberon): positions only from
+//    data/ephemeris/moons.obe (set_moon_ephemeris). There every series is relative to the barycentre of the planet's system, the planet's centre
+//    included ("<planet>_c"); a moon is drawn at planet (planets' file) + moon - <planet>_c, a local difference inside the satellite solution
+//    (tools/bake_ephemeris.py explains why). Without the file they do not exist (exists() is false) instead of sitting on their planet. GM and mean radius from Horizons OBJ_DATA; Phobos and Deimos are drawn as triaxial ellipsoids (triaxial_radii, pck00011).
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <string>
 #include <string_view>
 
 #include "ephemeris.hpp"
@@ -44,8 +49,10 @@ struct Body {
   MeanElements el;      // relative to the parent, in the ecliptic frame; unused for the root
 };
 
-inline const std::array<Body, 18>& catalogue() {
-  static const std::array<Body, 18> c = {{
+constexpr size_t kCount = 31;
+
+inline const std::array<Body, kCount>& catalogue() {
+  static const std::array<Body, kCount> c = {{
       {"sun", -1, 1.32712440041939e20, 6.957e8, 0.0, true, {}},
       {"mercury", 0, 22031.86855e9, 2439.4e3, 0.088, false, {0.38709927, 0.00000037, 0.20563593, 0.00001906, 7.00497902, -0.00594749, 252.25032350, 149472.67411175, 77.45779628, 0.16047689, 48.33076593, -0.12534081}},
       {"venus", 0, 324858.592e9, 6051.8e3, 0.76, false, {0.72333566, 0.00000390, 0.00677672, -0.00004107, 3.39467605, -0.00078890, 181.97909950, 58517.81538729, 131.60246718, 0.00268329, 76.67984255, -0.27769418}},
@@ -64,6 +71,23 @@ inline const std::array<Body, 18>& catalogue() {
       {"titan", 6, 8978.14e9, 2575.5e3, 0.27, false, {}},
       {"triton", 8, 1428.495e9, 1352.6e3, 0.76, false, {}},
       {"charon", 9, 106.10e9, 606e3, 0.25, false, {}},
+      // v3 small moons: GM (or mass) and mean radius from Horizons OBJ_DATA (tools/bake_ephemeris.py physical_moons, 2026-12-19). Albedos (approximate,
+      // taken from the Wikipedia infoboxes on 2026-12-19, NOT checked against the papers they cite): Phobos and Deimos spherical albedo (Simonelli et
+      // al. 1998; Thomas 1996), Saturn's moons bolometric Bond albedo (Enceladus Li et al. 2023, Tethys Buratti et al. 2022, Mimas/Dione/Rhea as
+      // given), Uranus' moons Bond albedo (Karkoschka 2001). Iapetus: see the comment at its row.
+      {"phobos", 4, 720824.0, 11048.3, 0.021, false, {}},  // mass 1.08e16 kg; radius: volumetric mean of the pck00011 axes
+      {"deimos", 4, 120137.0, 6203.05, 0.027, false, {}},  // mass 1.80e15 kg
+      {"mimas", 6, 2.503489e9, 198.8e3, 0.51, false, {}},
+      {"enceladus", 6, 7.210367e9, 252.3e3, 0.76, false, {}},
+      {"tethys", 6, 41.21e9, 536.3e3, 0.68, false, {}},
+      {"dione", 6, 73.116e9, 562.5e3, 0.43, false, {}},
+      {"rhea", 6, 153.94e9, 764.5e3, 0.59, false, {}},
+      {"iapetus", 6, 120.52e9, 734.5e3, 0.14, false, {}},  // albedo: the middle of the infobox's spherical-albedo range 0.01-0.27 (dark leading, bright trailing side); the USGS map is brightness-normalised, so the two tones are not drawn
+      {"miranda", 7, 4.3e9, 235.68e3, 0.20, false, {}},  // radius: volumetric mean of 240 x 234.2 x 232.9 km
+      {"ariel", 7, 83.43e9, 578.898e3, 0.23, false, {}},
+      {"umbriel", 7, 85.40e9, 584.7e3, 0.10, false, {}},
+      {"titania", 7, 222.8e9, 788.9e3, 0.17, false, {}},
+      {"oberon", 7, 205.34e9, 761.4e3, 0.14, false, {}},
   }};
   return c;
 }
@@ -78,6 +102,20 @@ inline int find(std::string_view name) {
     if (same) return int(i);
   }
   return -1;
+}
+
+// Semi-axes (m) of the bodies drawn as triaxial ellipsoids, along the body-fixed x (the prime meridian: the long axis, towards the planet), y and z
+// (the pole); {0, 0, 0} for a sphere. pck00011 BODY401_RADII and BODY402_RADII (IAU 2015 report).
+inline Vec3 triaxial_radii(int index) {
+  const std::string_view n = catalogue()[size_t(index)].name;
+  if (n == "phobos") return {13.0e3, 11.4e3, 9.1e3};
+  if (n == "deimos") return {7.8e3, 6.0e3, 5.1e3};
+  return {0, 0, 0};
+}
+// the radius of the sphere that holds the body: the mean radius, or an ellipsoid's long semi-axis
+inline double bounding_radius(int index) {
+  const Vec3 a = triaxial_radii(index);
+  return std::max(catalogue()[size_t(index)].radius, std::max(a.x, std::max(a.y, a.z)));
 }
 
 // Osculating-style elements (a in metres) at T Julian centuries after J2000, with M0 set to the mean anomaly at that moment
@@ -114,10 +152,13 @@ inline kepler::State mean_state(int index, const time::Epoch& t) {
   return {par.r + ecliptic_to_icrf(rel.r), par.v + ecliptic_to_icrf(rel.v)};
 }
 
-// The active ephemeris (not owned) and, per catalogue body, its index in it (-1 = not covered)
+// The active ephemeris (not owned) and, per catalogue body, its index in it (-1 = not covered); the same for the small moons' file, with the index of
+// the series of the moon's planet centre (relative to the same system barycentre)
 struct EphemerisBinding {
   const eph::Ephemeris* eph = nullptr;
-  std::array<int, 18> map{};
+  std::array<int, kCount> map{};
+  const eph::Ephemeris* moons = nullptr;
+  std::array<int, kCount> moon_map{}, moon_centre{};
   // optional override (the "what if" N-body run): returns true and fills the state when it answers
   bool (*override_fn)(void* ctx, int idx, const time::Epoch& t, kepler::State& out) = nullptr;
   void* override_ctx = nullptr;
@@ -131,10 +172,35 @@ inline void set_ephemeris(const eph::Ephemeris* e) {
 }
 inline const eph::Ephemeris* ephemeris() { return binding().eph; }
 
-// true if the position of this body at time t comes from the ephemeris
+// the small moons' file (moons.obe); a body already in the main file keeps its series there
+inline void set_moon_ephemeris(const eph::Ephemeris* e) {
+  EphemerisBinding& b = binding();
+  b.moons = e;
+  for (size_t i = 0; i < catalogue().size(); ++i) {
+    const int parent = catalogue()[i].parent;
+    b.moon_map[i] = e ? e->index(catalogue()[i].name) : -1;
+    b.moon_centre[i] = e && parent >= 0 ? e->index(std::string(catalogue()[size_t(parent)].name) + "_c") : -1;
+    if (b.moon_centre[i] < 0) b.moon_map[i] = -1;  // a moon without its planet's centre series cannot be placed
+  }
+}
+inline const eph::Ephemeris* moon_ephemeris() { return binding().moons; }
+
+inline bool from_moon_file(int index, const time::Epoch& t) {
+  const EphemerisBinding& b = binding();
+  return b.moons && b.moon_map[size_t(index)] >= 0 && !(b.eph && b.map[size_t(index)] >= 0) && b.moons->covers(t);
+}
+
+// true if the position of this body at time t comes from the ephemeris (the main file, or the moons' file on top of its planet's position)
 inline bool from_ephemeris(int index, const time::Epoch& t) {
   const EphemerisBinding& b = binding();
-  return b.eph && b.map[size_t(index)] >= 0 && b.eph->covers(t);
+  if (b.eph && b.map[size_t(index)] >= 0) return b.eph->covers(t);
+  return from_moon_file(index, t) && from_ephemeris(catalogue()[size_t(index)].parent, t);
+}
+
+// false for a moon that has neither mean elements nor an ephemeris series at t: it would sit at its planet's centre. The app neither draws nor lists it.
+inline bool exists(int index, const time::Epoch& t) {
+  const Body& b = catalogue()[size_t(index)];
+  return b.parent < 0 || has_elements(b) || from_ephemeris(index, t);
 }
 
 inline void set_override(bool (*fn)(void*, int, const time::Epoch&, kepler::State&), void* ctx) {
@@ -147,7 +213,15 @@ inline kepler::State reference_state(int index, const time::Epoch& t) {
   const EphemerisBinding& b = binding();
   if (from_ephemeris(index, t)) {
     kepler::State s;
-    if (b.eph->state(b.map[size_t(index)], t, s)) return s;
+    if (b.eph && b.map[size_t(index)] >= 0) {
+      if (b.eph->state(b.map[size_t(index)], t, s)) return s;
+    } else {
+      kepler::State c;
+      if (b.moons->state_rel(b.moon_map[size_t(index)], t, s) && b.moons->state_rel(b.moon_centre[size_t(index)], t, c)) {
+        const kepler::State par = reference_state(catalogue()[size_t(index)].parent, t);
+        return {par.r + (s.r - c.r), par.v + (s.v - c.v)};
+      }
+    }
   }
   return mean_state(index, t);
 }

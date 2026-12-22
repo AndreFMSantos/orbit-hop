@@ -43,6 +43,12 @@ time::Epoch epoch_from_seconds(double s) {
   return time::Epoch{int64_t(w), s - w};
 }
 
+bool moon_only(std::string_view n) {
+  for (const char* m : {"phobos", "deimos", "mimas", "enceladus", "tethys", "dione", "rhea", "iapetus", "miranda", "ariel", "umbriel", "titania", "oberon"})
+    if (n == m) return true;
+  return false;
+}
+
 // keeps the global binding clean for the other tests
 struct Bind {
   explicit Bind(const eph::Ephemeris* e) { bodies::set_ephemeris(e); }
@@ -55,6 +61,7 @@ TEST_CASE("file: every catalogue body is present; moons are centred on their pla
   CHECK(e.size() == 18);
   for (const auto& b : bodies::catalogue()) {
     const int i = e.index(b.name);
+    if (i < 0 && moon_only(b.name)) continue;  // the v3 small moons live in moons.obe
     REQUIRE(i >= 0);
     const int c = e.series(size_t(i)).center;
     if (b.parent > 0) {  // a moon (its parent is not the Sun): its planet is the centre
@@ -220,4 +227,105 @@ TEST_CASE("where the Moon's umbra falls on Earth at greatest eclipse (2026-08-12
   CHECK(best < 0.01);                        // inside the umbra: a total eclipse
   CHECK(std::abs(best_lat - 65.2) < 1.5);
   CHECK(std::abs(best_lon - (-25.2)) < 2.0);  // sphere vs geodetic latitude, Earth rotation at TDT instead of UT1 (0.3 deg): within 2 degrees
+}
+
+// ---- v3 small moons (data/ephemeris/moons.obe, uv run tools/bake_ephemeris.py bake_moons) ---------------------------------------------------------
+// Each moon relative to its system's barycentre, like its planet's centre ("<planet>_c") in the same file; the app draws planet + moon - <planet>_c
+// (tools/bake_ephemeris.py says why). Segments of one orbit or less, 12 to 20 coefficients per moon, chosen by measurement (MOONS there). Checked end to end, as the app draws it: moon minus planet (the
+// planet from the planets' file) against Horizons states relative to the planet's centre, at random times that are not fit nodes
+// (tests/fixtures/horizons_moons.json). Limits: 1 km, the planets' own plan limit (the scan before the bake found at most ~300 m, Mimas), and
+// 0.25 m/s (2e-5 of Mimas' orbital speed; Mimas keeps 3 cm/s even with segments of P/6, a floor of the source; velocities only enter aberration,
+// Doppler and the start of a "what if" run).
+namespace {
+eph::Ephemeris& moon_file() {
+  static eph::Ephemeris e;
+  static bool loaded = false;
+  if (!loaded) {
+    std::string err;
+    REQUIRE_MESSAGE(e.load(OHOP_MOONS_FILE, &err), err << " -- bake it with: uv run tools/bake_ephemeris.py bake_moons");
+    loaded = true;
+  }
+  return e;
+}
+struct BindMoons {
+  BindMoons(const eph::Ephemeris* e, const eph::Ephemeris* m) { bodies::set_ephemeris(e); bodies::set_moon_ephemeris(m); }
+  ~BindMoons() { bodies::set_ephemeris(nullptr); bodies::set_moon_ephemeris(nullptr); }
+};
+const char* const kSmallMoons[] = {"phobos", "deimos", "mimas", "enceladus", "tethys", "dione", "rhea", "iapetus", "miranda", "ariel", "umbriel", "titania", "oberon"};
+}  // namespace
+
+TEST_CASE("moons file: the centres of Mars, Saturn and Uranus and the 13 small moons, all relative to their system's barycentre") {
+  const auto& m = moon_file();
+  CHECK(m.size() == 16);
+  for (const char* s : {"mars_c", "saturn_c", "uranus_c"}) {
+    REQUIRE(m.index(s) >= 0);
+    CHECK(m.series(size_t(m.index(s))).center == -1);
+  }
+  for (const char* name : kSmallMoons) {
+    const int i = m.index(name), c = bodies::find(name);
+    REQUIRE_MESSAGE(i >= 0, name);
+    REQUIRE_MESSAGE(c >= 0, name);
+    CHECK(ephemeris().index(name) < 0);  // not in the planets' file: the moons' file is the only source
+    const std::string planet(bodies::catalogue()[size_t(bodies::catalogue()[size_t(c)].parent)].name);
+    CHECK((planet == "mars" || planet == "saturn" || planet == "uranus"));
+    CHECK(m.series(size_t(i)).center == -1);
+    CHECK(m.index(planet + "_c") >= 0);
+  }
+  CHECK(time::to_calendar(m.begin()).year == 1977);
+  CHECK(time::to_calendar(m.end()).year >= 2040);
+}
+
+TEST_CASE("moons file: Horizons states at off-node times, moon minus planet as the app draws them, within 1 km and 0.25 m/s") {
+  BindMoons bind(&ephemeris(), &moon_file());
+  const json::Value fx = fixtures("horizons_moons.json");
+  const json::Value* bs = fx.get("bodies");
+  REQUIRE(bs);
+  size_t n = 0;
+  for (size_t k = 0; k < bs->keys.size(); ++k) {
+    const std::string& name = bs->keys[k];
+    const int moon = bodies::find(name), planet = bodies::find(bs->vals[k].str("center", ""));
+    REQUIRE(moon >= 0);
+    REQUIRE(planet == bodies::catalogue()[size_t(moon)].parent);
+    double worst_p = 0, worst_v = 0;
+    for (const json::Value& s : bs->vals[k].get("samples")->a) {
+      const time::Epoch t = epoch_from_seconds(s.num("t", 0));
+      REQUIRE(bodies::from_ephemeris(moon, t));
+      const kepler::State a = bodies::reference_state(moon, t), p = bodies::reference_state(planet, t);
+      const auto& st = s.get("state")->a;
+      const Vec3 rp{st[0].n * 1e3, st[1].n * 1e3, st[2].n * 1e3}, rv{st[3].n * 1e3, st[4].n * 1e3, st[5].n * 1e3};
+      worst_p = std::max(worst_p, norm((a.r - p.r) - rp));
+      worst_v = std::max(worst_v, norm((a.v - p.v) - rv));
+      ++n;
+    }
+    MESSAGE(name << ": position " << worst_p << " m, velocity " << worst_v << " m/s");
+    CHECK(worst_p < 1000.0);
+    CHECK(worst_v < 0.25);
+  }
+  CHECK(n == 13 * 12);
+}
+
+TEST_CASE("a moon with neither mean elements nor a series does not exist; it exists once its file is bound") {
+  const time::Epoch t = time::from_calendar(2026, 6, 1, 0, 0, 0);
+  const int phobos = bodies::find("phobos"), io = bodies::find("io"), mars = bodies::find("mars"), moon = bodies::find("moon");
+  {
+    BindMoons none(nullptr, nullptr);
+    CHECK_FALSE(bodies::exists(phobos, t));
+    CHECK_FALSE(bodies::exists(io, t));
+    CHECK(bodies::exists(mars, t));
+    CHECK(bodies::exists(moon, t));  // the Moon has mean elements
+  }
+  {
+    BindMoons planets(&ephemeris(), nullptr);
+    CHECK_FALSE(bodies::exists(phobos, t));
+    CHECK(bodies::exists(io, t));
+  }
+  {
+    BindMoons both(&ephemeris(), &moon_file());
+    CHECK(bodies::exists(phobos, t));
+    CHECK_FALSE(bodies::exists(phobos, time::from_calendar(2060, 1, 1, 0, 0, 0)));  // outside the baked span
+    // the ellipsoid moon sits a Phobos orbit (9376 km mean) from Mars' centre
+    const double d = norm(bodies::position(phobos, t) - bodies::position(mars, t));
+    CHECK(d > 9.2e6);
+    CHECK(d < 9.6e6);
+  }
 }

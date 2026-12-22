@@ -36,6 +36,17 @@ SOURCES = {
     "triton": (False, -180.0),
     "pluto": (False, 0.0),
     "charon": (False, -180.0),   # page says "0 to 360" but the GeoTIFF (ProjNatOriginLong 0) and the data agree on -180..180: the sharp encounter hemisphere is at 0
+    # v3 small moons. Checked 2026-12-19 by eye on previews and full-resolution crops with the USGS Gazetteer centre points drawn on them (east
+    # longitude, asc-planetarynames-data *_nomenclature_center_pts): every one of these is stored east-positive, -180..180, although the ISIS labels
+    # of Enceladus, Rhea and Iapetus say "LongitudeDirection = PositiveWest" (with Ali Baba and Aladdin, Inktomi, Turgis and Engelier where the
+    # east reading puts them, and not mirrored). Mimas (a Map-a-Planet basemap, 0..360) has Herschel at 248.2 E.
+    "phobos": (False, -180.0),     # Stickney (311 E = -49) with Limtoc inside it
+    "mimas": (False, 0.0),
+    "enceladus": (False, -180.0),
+    "tethys": (False, -180.0),     # Odysseus 231.1 E, Penelope 110.8 E
+    "dione": (False, -180.0),      # Aeneas 313.7 E, the bright Padua Chasmata 112.8 E
+    "rhea": (False, -180.0),
+    "iapetus": (False, -180.0),
 }
 
 

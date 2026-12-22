@@ -14,7 +14,7 @@ inline bool try_load_sky(sky::Skymap& map) {
   std::string err;
   const auto t0 = std::chrono::steady_clock::now();
   if (!sky::load_exr_half(path, map, &err)) {
-    std::fprintf(stderr, "no sky map (%s); continuing with a black sky. Fetch it with black-hole-sim tools/fetch_sky.sh or set OHOP_DATA.\n", err.c_str());
+    report_missing_data("sky map", err, "the sky is black");
     return false;
   }
   std::fprintf(stderr, "sky map %dx%d read in %.2f s\n", map.w, map.h, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

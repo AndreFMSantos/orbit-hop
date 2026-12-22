@@ -51,6 +51,9 @@ struct UiState {
   // options owned by the UI and read by the window loop
   OverlayOptions ov;
   float bloom = 0.0f;
+  // HDR10 output (Advanced > Display): asked for by the UI, offered/active as reported by the window loop
+  bool hdr = false, hdr_available = false, hdr_active = false;
+  float hdr_peak = 1000.0f, hdr_paper = 203.0f, hdr_ui_white = 203.0f;  // nits: the display's peak, scene value 1.0 (BT.2408 reference white), the UI's white
   int wi_body = bodies::find("jupiter");
   float wi_factor = 100.0f;      // the What if card's mass factor
   // set by the window loop

@@ -31,6 +31,14 @@ inline const std::array<Info, 2>& catalogue() {
   return c;
 }
 
+// index of a satellite in catalogue() by its key ("iss", "hubble"), -1 if unknown
+inline int find(std::string_view key) {
+  const auto& c = catalogue();
+  for (size_t i = 0; i < c.size(); ++i)
+    if (c[i].key == key) return int(i);
+  return -1;
+}
+
 struct Tle {
   int norad_id = 0;
   time::Epoch epoch{};

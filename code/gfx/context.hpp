@@ -29,6 +29,8 @@ struct Context {
   VkPhysicalDeviceProperties props{};
   float max_anisotropy = 1.0f;
   bool validating = false;
+  bool swapchain_colorspace = false;  // VK_EXT_swapchain_colorspace (instance): surfaces may offer HDR10 and other colour spaces
+  bool hdr_metadata = false;          // VK_EXT_hdr_metadata (device): the swapchain can tell the compositor the content's light levels
 
   explicit Context(const ContextOptions& opt);
   ~Context();
